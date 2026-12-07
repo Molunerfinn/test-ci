@@ -168,6 +168,15 @@ jobs:
         working-directory: hub
         run: pnpm install
 
+      - name: Sync Staging R2 upload lifecycle
+        if: inputs.target_branch == 'main' && hashFiles('hub/packages/worker/scripts/sync-r2-upload-lifecycle.mjs') != ''
+        working-directory: hub/packages/worker
+        env:
+          PICGO_R2_LIFECYCLE_DEPLOY_TARGET: staging
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node scripts/sync-r2-upload-lifecycle.mjs staging
+
       - name: Run Database Migrations
         working-directory: hub/packages/worker
         env:
