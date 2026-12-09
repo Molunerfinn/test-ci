@@ -235,13 +235,27 @@ test('preview: detect diffs inside hub/ against the dispatched head', () => {
   assert.match(steps, /working-directory: hub\n(?:.*\n)*? {10}HEAD_SHA: \$\{\{ inputs\.head_sha \}\}\n {10}FORCE_PAGES: \$\{\{ inputs\.force_pages \}\}/u);
   assert.match(steps, /run: node \.github\/scripts\/preview-pages\.mjs detect$/mu);
   refute(text, /labeled/u);
-  for (const match of text.matchAll(/command: pages deploy .*$/gmu)) assert.match(match[0], /--commit-hash=\$\{\{ inputs\.head_sha \}\}$/u);
+  assert.match(text, /PAGES_BRANCH: pr-\$\{\{ inputs\.pr_number \}\}/u);
 });
+
+for (const file of ['.github/workflows/picgo-hub-deploy.yml', '.github/workflows/picgo-hub-preview.yml']) {
+  test(`${file}: Pages deploys run a pinned Wrangler outside the source dependencies and record the dispatched commit`, () => {
+    const text = read(file);
+    const deploys = [...text.matchAll(/^ +run: pnpm dlx wrangler@(\S+) pages deploy .*$/gmu)];
+    assert.equal(deploys.length, 2);
+    for (const match of deploys) {
+      assert.match(match[1], /^\d+\.\d+\.\d+$/u, 'pin an exact Wrangler version');
+      assert.match(match[0], /--branch="\$PAGES_BRANCH" --commit-hash="\$HEAD_SHA"$/u);
+    }
+    assert.equal((text.match(/HEAD_SHA: \$\{\{ inputs\.head_sha \}\}/gu) ?? []).length >= 2, true);
+    refute(text, /command: pages deploy/u);
+  });
+}
 
 test('deploy: branch-dependent values come from target_branch', () => {
   const text = read('.github/workflows/picgo-hub-deploy.yml');
   assert.match(text, /DATABASE_URL: \$\{\{ inputs\.target_branch == 'production' && secrets\.DATABASE_URL_PROD \|\| secrets\.DATABASE_URL_STAGING \}\}/u);
-  assert.match(text, /--branch=\$\{\{ inputs\.target_branch \}\}/u);
+  assert.match(text, /PAGES_BRANCH: \$\{\{ inputs\.target_branch \}\}/u);
 });
 
 test('deploy: Edge staging deploys from main inside the existing Worker job', () => {
