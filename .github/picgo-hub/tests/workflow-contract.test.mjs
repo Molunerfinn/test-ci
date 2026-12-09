@@ -289,6 +289,51 @@ test('preview: deploys the PR Edge Worker and targets it from preview custom dom
   assert.doesNotMatch(edge, /environment: production/u);
 });
 
+test('deploy: cf deploys Core and Edge for the pushed branch when the source has cloudflare.config.ts', () => {
+  const text = read('.github/workflows/picgo-hub-deploy.yml');
+  const steps = stepsOf(jobsOf(text).find((job) => job.id === 'deploy-worker'));
+  const step = (name) => steps.find((candidate) => candidate.includes(`name: ${name}\n`));
+
+  assert.match(step('Detect Worker toolchain'), /if \[ -f cloudflare\.config\.ts \]; then/u);
+  for (const name of ['Replace Worker config placeholders', 'Deploy to Cloudflare Workers', 'Deploy Edge Worker (staging)', 'Deploy Edge Worker (production)']) {
+    assert.match(step(name), /steps\.toolchain\.outputs\.tool == 'wrangler'/u, `${name} must only run for Wrangler sources`);
+  }
+  const select = step('Select cf mode');
+  assert.match(select, /production\) MODE=prod; HYPERDRIVE_ID="\$PROD_HYPERDRIVE_ID" ;;/u);
+  assert.match(select, /main\) MODE=staging; HYPERDRIVE_ID="\$DEV_HYPERDRIVE_ID" ;;/u);
+  assert.match(select, /Unsupported target branch/u);
+  const core = step('Deploy Worker with cf');
+  assert.match(core, /if: steps\.toolchain\.outputs\.tool == 'cf'/u);
+  assert.match(core, /working-directory: hub\/packages\/worker\n/u);
+  assert.match(core, /pnpm exec cf deploy --mode "\$CF_MODE" --secrets-file "\$SECRETS_FILE" --force$/mu);
+  assert.match(core, /trap 'rm -f "\$SECRETS_FILE"' EXIT/u);
+  const edge = step('Deploy Edge Worker with cf');
+  assert.match(edge, /working-directory: hub\/packages\/worker\/edge\n/u);
+  assert.match(edge, /run: pnpm exec cf deploy --mode "\$CF_MODE" --force$/mu);
+  refute(text, /--mode production\b|--mode "?production/u);
+});
+
+test('preview: cf deploys the PR Core and Edge Workers in preview mode when the source has cloudflare.config.ts', () => {
+  const text = read('.github/workflows/picgo-hub-preview.yml');
+  const steps = stepsOf(jobsOf(text).find((job) => job.id === 'deploy-worker'));
+  const step = (name) => steps.find((candidate) => candidate.includes(`name: ${name}\n`));
+
+  assert.match(step('Detect Worker toolchain'), /if \[ -f cloudflare\.config\.ts \]; then/u);
+  for (const name of ['Patch wrangler.jsonc for PR', 'Prepare Edge Worker config for PR', 'Deploy to Cloudflare Workers', 'Deploy Edge Worker (PR)']) {
+    assert.match(step(name), /steps\.toolchain\.outputs\.tool == 'wrangler'/u, `${name} must only run for Wrangler sources`);
+  }
+  assert.match(step('Select PR Hyperdrive for cf'), /echo "PICGO_PR_NUMBER=\$PR_NUMBER"/u);
+  const core = step('Deploy PR Worker with cf');
+  assert.match(core, /pnpm exec cf deploy --mode preview --secrets-file "\$SECRETS_FILE" --force$/mu);
+  for (const secret of ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID', 'CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN', 'CREEM_API_KEY', 'CREEM_WEBHOOK_SECRET']) {
+    assert.match(core, new RegExp(`${secret}: env\\.${secret}`, 'u'), `${secret} must reach the new PR Worker`);
+  }
+  const edge = step('Deploy Edge Worker (PR) with cf');
+  assert.match(edge, /working-directory: hub\/packages\/worker\/edge\n/u);
+  assert.match(edge, /run: pnpm exec cf deploy --mode preview --force$/mu);
+  refute(text, /--mode (?:"\$CF_MODE"|staging|prod)\b/u);
+});
+
 test('cleanup: removes the PR Edge Worker and its media route', () => {
   const text = read('.github/workflows/picgo-hub-cleanup.yml');
   assert.match(text, /EDGE_WORKER_NAME: picgo-edge-pr-\$\{\{ inputs\.pr_number \}\}/u);

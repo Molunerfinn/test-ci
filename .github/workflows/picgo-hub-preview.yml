@@ -312,6 +312,18 @@ jobs:
         working-directory: hub
         run: pnpm install
 
+      - name: Detect Worker toolchain
+        id: toolchain
+        working-directory: hub/packages/worker
+        run: |
+          # picgo-hub moved from Wrangler to cf (cloudflare.config.ts). Pull requests opened before the move still carry
+          # wrangler.jsonc, so pick the path from the checked-out source.
+          if [ -f cloudflare.config.ts ]; then
+            echo "tool=cf" >> "$GITHUB_OUTPUT"
+          else
+            echo "tool=wrangler" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Fetch Hyperdrive ID
         id: fetch-hyperdrive
         env:
@@ -326,6 +338,7 @@ jobs:
           echo "id=$ID" >> "$GITHUB_OUTPUT"
 
       - name: Patch wrangler.jsonc for PR
+        if: steps.toolchain.outputs.tool == 'wrangler'
         working-directory: hub/packages/worker
         env:
           SETUP_HYPERDRIVE_ID: ${{ needs.setup-env.outputs.hyperdrive_id }}
@@ -367,6 +380,7 @@ jobs:
           # The patched file is deliberately not printed: this repository's logs are public.
 
       - name: Prepare Edge Worker config for PR
+        if: steps.toolchain.outputs.tool == 'wrangler'
         id: edge-config
         working-directory: hub/packages/worker
         env:
@@ -460,6 +474,7 @@ jobs:
           echo "$DELETE_RESPONSE" | jq -e '.success == true' > /dev/null
 
       - name: Deploy to Cloudflare Workers
+        if: steps.toolchain.outputs.tool == 'wrangler'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -482,13 +497,69 @@ jobs:
           CREEM_WEBHOOK_SECRET: ${{ secrets.CREEM_WEBHOOK_SECRET }}
 
       - name: Deploy Edge Worker (PR)
-        if: steps.edge-config.outputs.present == 'true'
+        if: steps.edge-config.outputs.present == 'true' && steps.toolchain.outputs.tool == 'wrangler'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: 'hub/packages/worker'
           command: deploy -c wrangler.edge.jsonc
+
+      # cf derives the PR Worker names, custom domains, routes and vars from PICGO_PR_NUMBER in --mode preview
+      # (cloudflare.config.ts), replacing the sed patching above. The PR Edge Worker stays route-less: it exists so
+      # preview custom domains target a same-environment script.
+      - name: Select PR Hyperdrive for cf
+        if: steps.toolchain.outputs.tool == 'cf'
+        env:
+          SETUP_HYPERDRIVE_ID: ${{ needs.setup-env.outputs.hyperdrive_id }}
+          FETCHED_HYPERDRIVE_ID: ${{ steps.fetch-hyperdrive.outputs.id }}
+        run: |
+          # Prefer this run's setup output, fall back to the API lookup.
+          HYPERDRIVE_ID="$SETUP_HYPERDRIVE_ID"
+          if [ -z "$HYPERDRIVE_ID" ]; then
+            HYPERDRIVE_ID="$FETCHED_HYPERDRIVE_ID"
+          fi
+          if ! [[ "$HYPERDRIVE_ID" =~ ^[A-Za-z0-9-]+$ ]]; then
+            echo "::error::Malformed Hyperdrive ID."
+            exit 1
+          fi
+          {
+            echo "PICGO_HYPERDRIVE_ID=$HYPERDRIVE_ID"
+            echo "PICGO_PR_NUMBER=$PR_NUMBER"
+            echo "CF_SEND_TELEMETRY=false"
+          } >> "$GITHUB_ENV"
+
+      - name: Deploy PR Worker with cf
+        if: steps.toolchain.outputs.tool == 'cf'
+        working-directory: hub/packages/worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID }}
+          CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN }}
+          CREEM_API_KEY: ${{ secrets.CREEM_API_KEY }}
+          CREEM_WEBHOOK_SECRET: ${{ secrets.CREEM_WEBHOOK_SECRET }}
+        run: |
+          # A new Worker must receive every secret its config declares. JSON keeps values literal (dotenv files expand $VAR).
+          SECRETS_FILE="$RUNNER_TEMP/worker-secrets.json"
+          trap 'rm -f "$SECRETS_FILE"' EXIT
+          (umask 077 && jq -n '{
+            CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
+            CLOUDFLARE_API_TOKEN: env.CLOUDFLARE_API_TOKEN,
+            CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID: env.CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID,
+            CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN: env.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN,
+            CREEM_API_KEY: env.CREEM_API_KEY,
+            CREEM_WEBHOOK_SECRET: env.CREEM_WEBHOOK_SECRET
+          }' > "$SECRETS_FILE")
+          pnpm exec cf deploy --mode preview --secrets-file "$SECRETS_FILE" --force
+
+      - name: Deploy Edge Worker (PR) with cf
+        if: steps.toolchain.outputs.tool == 'cf'
+        working-directory: hub/packages/worker/edge
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: pnpm exec cf deploy --mode preview --force
 
   # Decides whether the Portal/Admin previews are missing or stale. The source is the PR head itself (not a local
   # merge commit), so the commit Cloudflare Pages recorded for the last deployment stays reachable for git diff.
