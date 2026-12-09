@@ -168,6 +168,18 @@ jobs:
         working-directory: hub
         run: pnpm install
 
+      - name: Detect Worker toolchain
+        id: toolchain
+        working-directory: hub/packages/worker
+        run: |
+          # picgo-hub moved from Wrangler to cf (cloudflare.config.ts). Snapshots from before the move still carry
+          # wrangler.jsonc, so pick the path from the checked-out source until production has shipped the cf config.
+          if [ -f cloudflare.config.ts ]; then
+            echo "tool=cf" >> "$GITHUB_OUTPUT"
+          else
+            echo "tool=wrangler" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run Database Migrations
         working-directory: hub/packages/worker
         env:
@@ -175,6 +187,7 @@ jobs:
         run: pnpm db:migrate
 
       - name: Replace Worker config placeholders
+        if: steps.toolchain.outputs.tool == 'wrangler'
         working-directory: hub/packages/worker
         env:
           PROD_HYPERDRIVE_ID: ${{ vars.CLOUDFLARE_HYPERDRIVE_ID }}
@@ -256,6 +269,7 @@ jobs:
           echo "$DELETE_RESPONSE" | jq -e '.success == true' > /dev/null
 
       - name: Deploy to Cloudflare Workers
+        if: steps.toolchain.outputs.tool == 'wrangler'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -281,7 +295,7 @@ jobs:
           fi
 
       - name: Deploy Edge Worker (staging)
-        if: inputs.target_branch == 'main' && steps.edge-config.outputs.present == 'true'
+        if: inputs.target_branch == 'main' && steps.edge-config.outputs.present == 'true' && steps.toolchain.outputs.tool == 'wrangler'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -294,7 +308,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
       - name: Deploy Edge Worker (production)
-        if: inputs.target_branch == 'production' && steps.edge-config.outputs.present == 'true'
+        if: inputs.target_branch == 'production' && steps.edge-config.outputs.present == 'true' && steps.toolchain.outputs.tool == 'wrangler'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -305,6 +319,52 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
+      # cf builds and deploys from cloudflare.config.ts. The mode picks the environment and the config rejects any other
+      # value, so a missing mode can never reach production. --force matches wrangler deploy: roll out 100% and proceed
+      # past changes made outside CI (dashboard edits, secret updates).
+      - name: Select cf mode
+        if: steps.toolchain.outputs.tool == 'cf'
+        env:
+          PROD_HYPERDRIVE_ID: ${{ vars.CLOUDFLARE_HYPERDRIVE_ID }}
+          DEV_HYPERDRIVE_ID: ${{ vars.CLOUDFLARE_DEV_HYPERDRIVE_ID }}
+        run: |
+          case "$TARGET_BRANCH" in
+            production) MODE=prod; HYPERDRIVE_ID="$PROD_HYPERDRIVE_ID" ;;
+            main) MODE=staging; HYPERDRIVE_ID="$DEV_HYPERDRIVE_ID" ;;
+            *) echo "::error::Unsupported target branch."; exit 1 ;;
+          esac
+          if ! [[ "$HYPERDRIVE_ID" =~ ^[A-Za-z0-9-]+$ ]]; then
+            echo "::error::The Hyperdrive ID variable is missing or malformed."
+            exit 1
+          fi
+          {
+            echo "CF_MODE=$MODE"
+            echo "PICGO_HYPERDRIVE_ID=$HYPERDRIVE_ID"
+            echo "CF_SEND_TELEMETRY=false"
+          } >> "$GITHUB_ENV"
+
+      - name: Deploy Worker with cf
+        if: steps.toolchain.outputs.tool == 'cf'
+        working-directory: hub/packages/worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          # Core keeps receiving the account ID and API token it uses for Analytics Engine queries, as with Wrangler.
+          # JSON keeps values literal (dotenv files expand $VAR). Every other secret already on the Worker is kept as is.
+          SECRETS_FILE="$RUNNER_TEMP/worker-secrets.json"
+          trap 'rm -f "$SECRETS_FILE"' EXIT
+          (umask 077 && jq -n '{CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN: env.CLOUDFLARE_API_TOKEN}' > "$SECRETS_FILE")
+          pnpm exec cf deploy --mode "$CF_MODE" --secrets-file "$SECRETS_FILE" --force
+
+      - name: Deploy Edge Worker with cf
+        if: steps.toolchain.outputs.tool == 'cf'
+        working-directory: hub/packages/worker/edge
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: pnpm exec cf deploy --mode "$CF_MODE" --force
 
   deploy-portal:
     runs-on: ubuntu-latest
@@ -366,12 +426,16 @@ jobs:
 
       # Deploying from inside the source checkout lets wrangler record the picgo-hub commit, not this repository's.
       - name: Deploy to Cloudflare Pages
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: hub
-          command: pages deploy packages/portal/dist --project-name=picgo-portal --branch=${{ inputs.target_branch }} --commit-hash=${{ inputs.head_sha }}
+        working-directory: hub
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_BRANCH: ${{ inputs.target_branch }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          WRANGLER_SEND_METRICS: 'false'
+        # cf 1.0 has no Pages direct upload, so Pages keeps Wrangler. dlx pins it outside the source checkout: picgo-hub no
+        # longer depends on Wrangler, and wrangler-action would fall back to `npm i wrangler` inside the pnpm workspace.
+        run: pnpm dlx wrangler@4.165.0 pages deploy packages/portal/dist --project-name=picgo-portal --branch="$PAGES_BRANCH" --commit-hash="$HEAD_SHA"
 
   deploy-admin:
     runs-on: ubuntu-latest
@@ -430,9 +494,13 @@ jobs:
         run: pnpm build
 
       - name: Deploy to Cloudflare Pages
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: hub
-          command: pages deploy packages/admin/dist --project-name=picgo-admin --branch=${{ inputs.target_branch }} --commit-hash=${{ inputs.head_sha }}
+        working-directory: hub
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_BRANCH: ${{ inputs.target_branch }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          WRANGLER_SEND_METRICS: 'false'
+        # cf 1.0 has no Pages direct upload, so Pages keeps Wrangler. dlx pins it outside the source checkout: picgo-hub no
+        # longer depends on Wrangler, and wrangler-action would fall back to `npm i wrangler` inside the pnpm workspace.
+        run: pnpm dlx wrangler@4.165.0 pages deploy packages/admin/dist --project-name=picgo-admin --branch="$PAGES_BRANCH" --commit-hash="$HEAD_SHA"
