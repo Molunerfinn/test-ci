@@ -361,13 +361,15 @@ test('preview: cf deploys the PR Core and Edge Workers in preview mode when the 
   refute(text, /--mode (?:"\$CF_MODE"|staging|prod)\b/u);
 });
 
-test('cleanup: removes the PR Edge Worker and its media route', () => {
+test('cleanup: all Cloudflare jobs use the checked helper without suppressing failures', () => {
   const text = read('.github/workflows/picgo-hub-cleanup.yml');
   assert.match(text, /EDGE_WORKER_NAME: picgo-edge-pr-\$\{\{ inputs\.pr_number \}\}/u);
-  assert.match(text, /for script in "\$WORKER_NAME" "\$EDGE_WORKER_NAME"; do/u);
-  assert.match(text, /MEDIA_ROUTE_PATTERN="\$\{HOSTNAME\}\/m\/\*"/u);
-  assert.match(text, /Refusing to delete an unexpected Worker name/u);
-  assert.match(text, /Refusing to delete an unexpected Edge Worker name/u);
+  for (const kind of ['custom-hostnames', 'hyperdrive', 'worker', 'dns']) {
+    const job = jobsOf(text).find(({ id }) => id === `cleanup-${kind}`);
+    const step = stepsOf(job).at(-1);
+    assert.ok(runScripts(step).at(-1).trimEnd().endsWith(`node .github/picgo-hub/cloudflare-cleanup.mjs ${kind}`), kind);
+    assert.doesNotMatch(step, /continue-on-error|\|\| true|api\.cloudflare\.com/u);
+  }
 });
 
 test('PR comments use a pull-requests:write App token and match picgo-bot comments', () => {

@@ -143,20 +143,7 @@ jobs:
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
         run: |
-          case "$WORKER_NAME" in
-            picgo-worker-pr-*) ;;
-            *) echo "::error::Refusing to clean up an unexpected Worker name."; exit 1 ;;
-          esac
-          case "$EDGE_WORKER_NAME" in
-            picgo-edge-pr-*) ;;
-            *) echo "::error::Refusing to clean up an unexpected Edge Worker name."; exit 1 ;;
-          esac
-
-          if [ -z "$CF_ZONE_ID" ]; then
-            echo "CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID is empty, skipping custom hostname cleanup."
-            exit 0
-          fi
-
+          set -eo pipefail
           BRANCH_NAME="pr-${PR_NUMBER}"
           if [ "$BRANCH_ID" = absent ]; then
             echo "Neon branch '${BRANCH_NAME}' not found, skipping custom hostname cleanup."
@@ -178,119 +165,7 @@ jobs:
           DB_RECORDS=$(psql "$CONN_URI" -v ON_ERROR_STOP=1 -Atc \
             "select coalesce(json_agg(json_build_object('hostname', hostname, 'providerHostnameId', provider_hostname_id)), '[]'::json) from user_custom_domains where provider_hostname_id is not null;" 2>/dev/null)
 
-          if [ "$DB_RECORDS" = "[]" ]; then
-            echo "No PR custom domain records found in ${BRANCH_NAME}."
-            exit 0
-          fi
-
-          fetch_cloudflare_pages() {
-            local base_url="$1"
-            local page=1
-            local total_pages=1
-            local results="[]"
-
-            while [ "$page" -le "$total_pages" ]; do
-              local separator="?"
-              if [[ "$base_url" == *\?* ]]; then
-                separator="&"
-              fi
-
-              local response
-              response=$(curl -sS -X GET \
-                "${base_url}${separator}per_page=50&page=${page}" \
-                -H "Authorization: Bearer ${CF_API_TOKEN}" \
-                -H "Content-Type: application/json")
-
-              echo "$response" | jq -e '.success == true' > /dev/null
-
-              local page_result
-              page_result=$(echo "$response" | jq -c '.result // []')
-              results=$(jq -c --argjson existing "$results" --argjson current "$page_result" -n '$existing + $current')
-
-              local response_page
-              local response_total_pages
-              response_page=$(echo "$response" | jq -r '.result_info.page // empty')
-              response_total_pages=$(echo "$response" | jq -r '.result_info.total_pages // empty')
-
-              if [ -z "$response_page" ] || [ -z "$response_total_pages" ]; then
-                break
-              fi
-
-              page=$((response_page + 1))
-              total_pages="$response_total_pages"
-            done
-
-            printf '%s\n' "$results"
-          }
-
-          echo "Finding DB-backed custom hostnames with origin: ${PR_MEDIA_DOMAIN}"
-          HOSTNAMES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames")
-          MATCHES=$(echo "$HOSTNAMES" \
-            | jq -c \
-              --arg origin "$PR_MEDIA_DOMAIN" \
-              --argjson db_records "$DB_RECORDS" \
-              'def has_pr_record($hostname_id; $hostname): any($db_records[]?; .providerHostnameId == $hostname_id and .hostname == $hostname);
-               .[]? | select(.custom_origin_server == $origin and has_pr_record(.id; .hostname)) | {id, hostname}')
-
-          if [ -z "$MATCHES" ]; then
-            echo "No DB-backed PR custom hostnames found for ${PR_MEDIA_DOMAIN}."
-            exit 0
-          fi
-
-          ROUTES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes?match=all")
-
-          echo "$MATCHES" | while IFS= read -r item; do
-            HOSTNAME_ID=$(echo "$item" | jq -r '.id')
-            HOSTNAME=$(echo "$item" | jq -r '.hostname')
-
-            if [ -z "$HOSTNAME_ID" ] || [ -z "$HOSTNAME" ]; then
-              echo "Skipping malformed custom hostname item."
-              continue
-            fi
-
-            echo "Deleting custom hostname."
-            DELETE_HOSTNAME_RESPONSE=$(curl -sS -X DELETE \
-              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames/${HOSTNAME_ID}" \
-              -H "Authorization: Bearer ${CF_API_TOKEN}" \
-              -H "Content-Type: application/json")
-            echo "$DELETE_HOSTNAME_RESPONSE" | jq -e '.success == true' > /dev/null
-
-            ROUTE_PATTERN="${HOSTNAME}/*"
-            ROUTE_ID=$(echo "$ROUTES" \
-              | jq -r \
-                --arg pattern "$ROUTE_PATTERN" \
-                --arg script "$WORKER_NAME" \
-                '.[]? | select(.pattern == $pattern and .script == $script) | .id // empty')
-
-            if [ -n "$ROUTE_ID" ]; then
-              echo "Deleting worker route."
-              DELETE_ROUTE_RESPONSE=$(curl -sS -X DELETE \
-                "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes/${ROUTE_ID}" \
-                -H "Authorization: Bearer ${CF_API_TOKEN}" \
-                -H "Content-Type: application/json")
-              echo "$DELETE_ROUTE_RESPONSE" | jq -e '.success == true' > /dev/null
-            else
-              echo "Worker route not found, skipping."
-            fi
-
-            MEDIA_ROUTE_PATTERN="${HOSTNAME}/m/*"
-            MEDIA_ROUTE_ID=$(echo "$ROUTES" \
-              | jq -r \
-                --arg pattern "$MEDIA_ROUTE_PATTERN" \
-                --arg script "$EDGE_WORKER_NAME" \
-                '.[]? | select(.pattern == $pattern and .script == $script) | .id // empty')
-
-            if [ -n "$MEDIA_ROUTE_ID" ]; then
-              echo "Deleting media worker route."
-              DELETE_MEDIA_ROUTE_RESPONSE=$(curl -sS -X DELETE \
-                "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes/${MEDIA_ROUTE_ID}" \
-                -H "Authorization: Bearer ${CF_API_TOKEN}" \
-                -H "Content-Type: application/json")
-              echo "$DELETE_MEDIA_ROUTE_RESPONSE" | jq -e '.success == true' > /dev/null
-            else
-              echo "Media worker route not found, skipping."
-            fi
-          done
+          printf '%s\n' "$DB_RECORDS" | node .github/picgo-hub/cloudflare-cleanup.mjs custom-hostnames
 
   cleanup-database:
     runs-on: ubuntu-latest
@@ -388,24 +263,7 @@ jobs:
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          HYPERDRIVE_NAME="picgo-pr-${PR_NUMBER}"
-          echo "Looking for Hyperdrive: $HYPERDRIVE_NAME"
-
-          HYPERDRIVE_ID=$(curl -s -X GET \
-            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/hyperdrive/configs" \
-            -H "Authorization: Bearer ${CF_API_TOKEN}" \
-            | jq -r --arg name "$HYPERDRIVE_NAME" '.result[] | select(.name == $name) | .id // empty')
-
-          if [ -n "$HYPERDRIVE_ID" ]; then
-            echo "Deleting Hyperdrive config."
-            curl -s -X DELETE \
-              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/hyperdrive/configs/${HYPERDRIVE_ID}" \
-              -H "Authorization: Bearer ${CF_API_TOKEN}" \
-              | jq '.success'
-          else
-            echo "Hyperdrive not found, skipping."
-          fi
+        run: node .github/picgo-hub/cloudflare-cleanup.mjs hyperdrive
 
   # Queue cleanup was removed with the CSAM queue pipeline deprecation.
   cleanup-worker:
@@ -452,23 +310,7 @@ jobs:
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          case "$WORKER_NAME" in
-            picgo-worker-pr-*) ;;
-            *) echo "::error::Refusing to delete an unexpected Worker name."; exit 1 ;;
-          esac
-          case "$EDGE_WORKER_NAME" in
-            picgo-edge-pr-*) ;;
-            *) echo "::error::Refusing to delete an unexpected Edge Worker name."; exit 1 ;;
-          esac
-
-          for script in "$WORKER_NAME" "$EDGE_WORKER_NAME"; do
-            echo "Deleting Worker: ${script}"
-            curl -s -X DELETE \
-              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/${script}" \
-              -H "Authorization: Bearer ${CF_API_TOKEN}" \
-              | jq '.success'
-          done
+        run: node .github/picgo-hub/cloudflare-cleanup.mjs worker
 
   cleanup-dns:
     runs-on: ubuntu-latest
@@ -516,63 +358,7 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID_PICGO_APP }}
           MEDIA_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID_PICGOCLOUD_COM }}
-        run: |
-          remove_pages_domain() {
-            local project_name="$1"
-            local domain_name="$2"
-
-            echo "Removing Pages custom domain ${domain_name} from ${project_name}"
-            curl -s -X DELETE \
-              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/pages/projects/${project_name}/domains/${domain_name}" \
-              -H "Authorization: Bearer ${CF_API_TOKEN}" \
-              -H "Content-Type: application/json" > /dev/null || true
-          }
-
-          remove_dns_record() {
-            local domain_name="$1"
-            local record_id
-
-            record_id=$(curl -s -X GET \
-              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records?type=CNAME&name=${domain_name}" \
-              -H "Authorization: Bearer ${CF_API_TOKEN}" \
-              -H "Content-Type: application/json" \
-              | jq -r '.result[0].id // empty')
-
-            if [ -n "$record_id" ]; then
-              echo "Deleting DNS record for ${domain_name}"
-              curl -s -X DELETE \
-                "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${record_id}" \
-                -H "Authorization: Bearer ${CF_API_TOKEN}" \
-                -H "Content-Type: application/json" > /dev/null || true
-            else
-              echo "DNS record not found for ${domain_name}, skipping."
-            fi
-          }
-
-          remove_pages_domain "picgo-portal" "$PR_PORTAL_DOMAIN"
-          remove_dns_record "$PR_PORTAL_DOMAIN"
-
-          remove_pages_domain "picgo-admin" "$PR_ADMIN_DOMAIN"
-          remove_dns_record "$PR_ADMIN_DOMAIN"
-
-          # Remove the PR media domain's DNS record from the picgocloud.com zone.
-          if [ -n "$MEDIA_ZONE_ID" ]; then
-            MEDIA_RECORD_ID=$(curl -s -X GET \
-              "https://api.cloudflare.com/client/v4/zones/${MEDIA_ZONE_ID}/dns_records?type=CNAME&name=${PR_MEDIA_DOMAIN}" \
-              -H "Authorization: Bearer ${CF_API_TOKEN}" \
-              -H "Content-Type: application/json" \
-              | jq -r '.result[0].id // empty')
-
-            if [ -n "$MEDIA_RECORD_ID" ]; then
-              echo "Deleting DNS record for ${PR_MEDIA_DOMAIN}"
-              curl -s -X DELETE \
-                "https://api.cloudflare.com/client/v4/zones/${MEDIA_ZONE_ID}/dns_records/${MEDIA_RECORD_ID}" \
-                -H "Authorization: Bearer ${CF_API_TOKEN}" \
-                -H "Content-Type: application/json" > /dev/null || true
-            else
-              echo "DNS record not found for ${PR_MEDIA_DOMAIN}, skipping."
-            fi
-          fi
+        run: node .github/picgo-hub/cloudflare-cleanup.mjs dns
 
   comment-cleanup:
     runs-on: ubuntu-latest
