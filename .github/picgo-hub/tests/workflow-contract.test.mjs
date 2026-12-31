@@ -21,19 +21,22 @@ const WORKFLOWS = [
       'Test Worker',
       'Setup Neon Branch && Hyperdrive',
       'Deploy PR Worker (API)',
+      'Register Preview Routing',
       'Detect Pages Changes',
       'Deploy Portal Preview',
       'Deploy Admin Preview',
       'Comment Preview Result',
     ],
     concurrencyGroup: 'picgo-hub-preview-${{ inputs.pr_number }}',
-    cancelInProgress: 'true',
+    cancelInProgress: 'false',
+    routingJob: 'register-routing',
   },
   {
     file: '.github/workflows/picgo-hub-cleanup.yml',
     prefix: 'picgo-hub-cleanup',
     kind: 'cleanup',
     jobs: [
+      'Close Preview Routing',
       'Cleanup Custom Hostnames',
       'Cleanup Neon Branch',
       'Cleanup Hyperdrive',
@@ -41,7 +44,8 @@ const WORKFLOWS = [
       'Cleanup DNS Records',
       'Comment Cleanup Result',
     ],
-    concurrencyGroup: 'picgo-hub-cleanup-${{ inputs.pr_number }}',
+    concurrencyGroup: 'picgo-hub-preview-${{ inputs.pr_number }}',
+    routingJob: 'close-routing',
     cancelInProgress: 'false',
   },
   {
@@ -167,6 +171,10 @@ for (const workflow of WORKFLOWS) {
     const permissions = topLevel(text, 'permissions');
     assert.deepEqual(permissions.body.filter((line) => line.trim()), ['  contents: read']);
     for (const job of jobsOf(text)) {
+      if (job.id === workflow.routingJob) {
+        assert.match(job.lines.join('\n'), /^    permissions:\n      contents: read\n      id-token: write\n    uses: \.\/\.github\/workflows\/picgo-hub-domain-routing.yml$/mu);
+        continue;
+      }
       assert.ok(!job.lines.some((line) => /^ {4}permissions:/u.test(line)), `job ${job.id} widens permissions`);
     }
     refute(text, /GITHUB_TOKEN|github\.token/u);
@@ -191,6 +199,7 @@ for (const workflow of WORKFLOWS) {
 
   test(`${workflow.prefix}: installs and tests run without secrets`, () => {
     for (const job of jobsOf(text)) {
+      if (job.id === workflow.routingJob) continue; // Local workflow call, no steps.
       for (const step of stepsOf(job)) {
         if (/pnpm install|pnpm test|node --test/u.test(step)) assert.doesNotMatch(step, /secrets\./u, step);
       }
@@ -199,6 +208,10 @@ for (const workflow of WORKFLOWS) {
 
   test(`${workflow.prefix}: every job checks out trusted helpers, then validates the dispatch`, () => {
     for (const job of jobsOf(text)) {
+      if (job.id === workflow.routingJob) {
+        assert.match(job.lines.join('\n'), /dispatch: \$\{\{ toJSON\(inputs\) \}\}/u);
+        continue;
+      }
       const [helpers, validate] = stepsOf(job);
       assert.match(helpers, /uses: actions\/checkout@v5\n {8}with:\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/picgo-hub$/mu, job.id);
       assert.match(validate, /uses: \.\/\.github\/picgo-hub\/checkout\n/u, job.id);

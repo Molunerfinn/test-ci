@@ -83,6 +83,15 @@ runs:
         permission-contents: read
         skip-token-revoke: true
 
+    - name: Reject stale preview dispatches before running source code
+      if: inputs.kind == 'preview' && inputs.checkout == 'true'
+      uses: ./.github/picgo-hub/preview-guard
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.private-key }}
+        state: open
+        dispatch: ${{ toJSON(github.event.inputs) }}
+
     - name: Check out the immutable source head
       if: ${{ inputs.checkout == 'true' }}
       uses: actions/checkout@v5
