@@ -1,8 +1,9 @@
 name: picgo-hub preview
 run-name: picgo-hub-preview:${{ inputs.request_id }}
-# Migrated from PicGo/picgo-hub .github/workflows/deploy-preview.yml.
-# picgo-bot dispatches on open, reopen, synchronize or preview:force-pages
-# and mirrors job names as checks in Hub. Keep secrets in step-level env only.
+# Migrated from PicGo/picgo-hub .github/workflows/deploy-preview.yml. picgo-bot dispatches it when a pull request is
+# opened, reopened, or synchronized, or gains the preview:force-pages label, and mirrors each job below back to
+# picgo-hub as a check run named after the job, so job names are a protocol. This repository is public: never print
+# configuration, and keep secrets in step-level env only.
 # yamllint disable rule:line-length
 
 on:
@@ -46,7 +47,7 @@ permissions:
 
 concurrency:
   group: picgo-hub-preview-${{ inputs.pr_number }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 # Derived from inputs only (no secrets). Run scripts read these as shell variables, never through expressions.
 env:
@@ -137,7 +138,6 @@ jobs:
     name: Setup Neon Branch && Hyperdrive
     outputs:
       hyperdrive_id: ${{ steps.create-hyperdrive.outputs.id }}
-      branch_id: ${{ steps.create-branch.outputs.branch_id }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@v5
@@ -268,8 +268,6 @@ jobs:
   deploy-worker:
     runs-on: ubuntu-latest
     name: Deploy PR Worker (API)
-    outputs:
-      routing: ${{ steps.select-cf.outputs.routing }}
     needs: [setup-env, test-worker]
     if: |
       always() &&
@@ -511,15 +509,10 @@ jobs:
       # (cloudflare.config.ts), replacing the sed patching above. The PR Edge Worker stays route-less: it exists so
       # preview custom domains target a same-environment script.
       - name: Select PR Hyperdrive for cf
-        id: select-cf
         if: steps.toolchain.outputs.tool == 'cf'
         env:
           SETUP_HYPERDRIVE_ID: ${{ needs.setup-env.outputs.hyperdrive_id }}
           FETCHED_HYPERDRIVE_ID: ${{ steps.fetch-hyperdrive.outputs.id }}
-          GENERATION: ${{ needs.setup-env.outputs.branch_id }}
-          HEAD_SHA: ${{ inputs.head_sha }}
-          PICGO_ROUTING_ENABLED: ${{ vars.PICGO_ROUTING_ENABLED }}
-          ROUTING_CONFIGURED: ${{ vars.PICGO_ROUTING_SHA != '' }}
         run: |
           # Prefer this run's setup output, fall back to the API lookup.
           HYPERDRIVE_ID="$SETUP_HYPERDRIVE_ID"
@@ -535,16 +528,6 @@ jobs:
             echo "PICGO_PR_NUMBER=$PR_NUMBER"
             echo "CF_SEND_TELEMETRY=false"
           } >> "$GITHUB_ENV"
-          # Draining still needs the same bindings; only registration is switched off.
-          if [[ ( "$PICGO_ROUTING_ENABLED" == true || "$ROUTING_CONFIGURED" == true ) && -f hub/packages/worker/scripts/domain-routing/cli.ts ]]; then
-            [[ "$GENERATION" =~ ^br-[a-z0-9-]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
-            {
-              echo "PICGO_DOMAIN_ENV=preview"
-              echo "PICGO_DOMAIN_GENERATION=$GENERATION"
-              echo "PICGO_DOMAIN_SHA=$HEAD_SHA"
-            } >> "$GITHUB_ENV"
-            echo 'routing=true' >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Deploy PR Worker with cf
         if: steps.toolchain.outputs.tool == 'cf'
@@ -553,7 +536,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID }}
-          CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN: ${{ steps.select-cf.outputs.routing != 'true' && secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN || '' }}
+          CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN }}
           CREEM_API_KEY: ${{ secrets.CREEM_API_KEY }}
           CREEM_WEBHOOK_SECRET: ${{ secrets.CREEM_WEBHOOK_SECRET }}
         run: |
@@ -567,7 +550,7 @@ jobs:
             CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN: env.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN,
             CREEM_API_KEY: env.CREEM_API_KEY,
             CREEM_WEBHOOK_SECRET: env.CREEM_WEBHOOK_SECRET
-          } | if env.PICGO_DOMAIN_ENV == "preview" then del(.CLOUDFLARE_API_TOKEN, .CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN) else . end' > "$SECRETS_FILE")
+          }' > "$SECRETS_FILE")
           pnpm exec cf deploy --mode preview --secrets-file "$SECRETS_FILE" --force
 
       - name: Deploy Edge Worker (PR) with cf
@@ -577,28 +560,6 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: pnpm exec cf deploy --mode preview --force
-
-  register-routing:
-    name: Register Preview Routing
-    needs: [setup-env, deploy-worker]
-    if: vars.PICGO_ROUTING_ENABLED == 'true' && needs.deploy-worker.outputs.routing == 'true'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/picgo-hub-domain-routing.yml
-    with:
-      command: register
-      dispatch: ${{ toJSON(inputs) }}
-      generation: ${{ needs.setup-env.outputs.branch_id }}
-    secrets:
-      PICGO_APP_PRIVATE_KEY: ${{ secrets.PICGO_APP_PRIVATE_KEY }}
-      NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-      NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID }}
-      CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN }}
-      PICGO_ROUTING_CONFIG: ${{ secrets.PICGO_ROUTING_CONFIG }}
 
   # Decides whether the Portal/Admin previews are missing or stale. The source is the PR head itself (not a local
   # merge commit), so the commit Cloudflare Pages recorded for the last deployment stays reachable for git diff.
@@ -819,7 +780,7 @@ jobs:
   comment-preview:
     runs-on: ubuntu-latest
     name: Comment Preview Result
-    needs: [test-worker, setup-env, deploy-worker, register-routing, detect-pages-changes, deploy-portal, deploy-admin]
+    needs: [test-worker, setup-env, deploy-worker, detect-pages-changes, deploy-portal, deploy-admin]
     if: always() && !cancelled()
     steps:
       - name: Check out trusted CI helpers
@@ -864,7 +825,6 @@ jobs:
           TEST_RESULT: ${{ needs.test-worker.result }}
           SETUP_RESULT: ${{ needs.setup-env.result }}
           WORKER_RESULT: ${{ needs.deploy-worker.result }}
-          ROUTING_RESULT: ${{ needs.register-routing.result }}
           DETECT_RESULT: ${{ needs.detect-pages-changes.result }}
           PORTAL_CHANGED: ${{ needs.detect-pages-changes.outputs.portal_changed }}
           ADMIN_CHANGED: ${{ needs.detect-pages-changes.outputs.admin_changed }}
@@ -875,7 +835,6 @@ jobs:
 
           if [ "$TEST_RESULT" = "success" ] && \
              [ "$WORKER_RESULT" = "success" ] && \
-             { [ "$ROUTING_RESULT" = "success" ] || [ "$ROUTING_RESULT" = "skipped" ]; } && \
              { [ "$SETUP_RESULT" = "success" ] || [ "$SETUP_RESULT" = "skipped" ]; } && \
              [ "$DETECT_RESULT" = "success" ] && \
              { [ "$PORTAL_CHANGED" != "true" ] || [ "$PORTAL_RESULT" = "success" ]; } && \

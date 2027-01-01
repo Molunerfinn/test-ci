@@ -1,8 +1,8 @@
 name: picgo-hub cleanup
 run-name: picgo-hub-cleanup:${{ inputs.request_id }}
-# Migrated from PicGo/picgo-hub .github/workflows/cleanup-preview.yml.
-# picgo-bot dispatches on close and mirrors job names as checks in Hub.
-# Only the isolated routing workflow may run the reviewed Hub revision.
+# Migrated from PicGo/picgo-hub .github/workflows/cleanup-preview.yml. picgo-bot dispatches it when a pull request is
+# closed and mirrors each job below back to picgo-hub as a check run named after the job, so job names are a
+# protocol. None of these jobs needs the picgo-hub source; each only validates the dispatch and calls external APIs.
 # This repository is public: keep secrets in step-level env only.
 # yamllint disable rule:line-length
 
@@ -46,7 +46,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: picgo-hub-preview-${{ inputs.pr_number }}
+  group: picgo-hub-cleanup-${{ inputs.pr_number }}
   cancel-in-progress: false
 
 # Derived from inputs only (no secrets). Run scripts read these as shell variables, never through expressions.
@@ -63,39 +63,10 @@ env:
   PR_MEDIA_DOMAIN: pr-${{ inputs.pr_number }}.picgocloud.com
 
 jobs:
-  close-routing:
-    name: Close Preview Routing
-    if: vars.PICGO_ROUTING_ENABLED == 'true' || vars.PICGO_ROUTING_SHA != '' || vars.PICGO_ROUTING_ROLE_ARN != ''
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/picgo-hub-domain-routing.yml
-    with:
-      command: close
-      dispatch: ${{ toJSON(inputs) }}
-    secrets:
-      PICGO_APP_PRIVATE_KEY: ${{ secrets.PICGO_APP_PRIVATE_KEY }}
-      NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-      NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID }}
-      CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN }}
-      PICGO_ROUTING_CONFIG: ${{ secrets.PICGO_ROUTING_CONFIG }}
-
   # Custom hostnames are listed from the PR's Neon branch, so they must be removed before the branch is deleted.
   cleanup-custom-hostnames:
     runs-on: ubuntu-latest
     name: Cleanup Custom Hostnames
-    needs: close-routing
-    if: |
-      !cancelled() && (
-        (needs.close-routing.result == 'success' && needs.close-routing.outputs.closed_at != '' && needs.close-routing.outputs.generation != '') ||
-        (needs.close-routing.result == 'skipped' && vars.PICGO_ROUTING_ENABLED != 'true' && vars.PICGO_ROUTING_SHA == '' && vars.PICGO_ROUTING_ROLE_ARN == '')
-      )
-    outputs:
-      generation: ${{ steps.guard.outputs.generation }}
-      closed_at: ${{ steps.guard.outputs.closed_at }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@v5
@@ -120,32 +91,37 @@ jobs:
       - name: Install PostgreSQL client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Verify current closure and Neon generation
-        id: guard
-        uses: ./.github/picgo-hub/preview-guard
-        with:
-          app-id: ${{ vars.PICGO_APP_ID }}
-          private-key: ${{ secrets.PICGO_APP_PRIVATE_KEY }}
-          dispatch: ${{ toJSON(inputs) }}
-          state: closed
-          closed-at: ${{ needs.close-routing.outputs.closed_at }}
-          generation: ${{ needs.close-routing.outputs.generation }}
-          check-generation: 'true'
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
-
       - name: Delete PR custom hostnames and routes
         env:
-          BRANCH_ID: ${{ steps.guard.outputs.generation }}
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_HOSTNAMES_API_TOKEN: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN }}
           CF_ZONE_ID: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID }}
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
         run: |
-          set -eo pipefail
+          case "$WORKER_NAME" in
+            picgo-worker-pr-*) ;;
+            *) echo "::error::Refusing to clean up an unexpected Worker name."; exit 1 ;;
+          esac
+          case "$EDGE_WORKER_NAME" in
+            picgo-edge-pr-*) ;;
+            *) echo "::error::Refusing to clean up an unexpected Edge Worker name."; exit 1 ;;
+          esac
+
+          if [ -z "$CF_ZONE_ID" ]; then
+            echo "CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID is empty, skipping custom hostname cleanup."
+            exit 0
+          fi
+
           BRANCH_NAME="pr-${PR_NUMBER}"
-          if [ "$BRANCH_ID" = absent ]; then
+          BRANCH_INFO=$(curl -fsS -X GET \
+            "https://console.neon.tech/api/v2/projects/${NEON_PROJECT_ID}/branches" \
+            -H "Authorization: Bearer ${NEON_API_KEY}" \
+            -H "Content-Type: application/json")
+          echo "$BRANCH_INFO" | jq -e '.branches | type == "array"' > /dev/null
+          BRANCH_ID=$(echo "$BRANCH_INFO" | jq -r --arg branch_name "$BRANCH_NAME" '.branches[]? | select(.name == $branch_name) | .id // empty')
+
+          if [ -z "$BRANCH_ID" ]; then
             echo "Neon branch '${BRANCH_NAME}' not found, skipping custom hostname cleanup."
             exit 0
           fi
@@ -160,22 +136,139 @@ jobs:
             echo "Could not get connection URI for '${BRANCH_NAME}'."
             exit 1
           fi
+          # Logs are public, and a psql connection error names the host.
+          echo "::add-mask::$CONN_URI"
+          for field in username password hostname; do
+            echo "::add-mask::$(CONN_URI="$CONN_URI" FIELD="$field" node -p 'new URL(process.env.CONN_URI)[process.env.FIELD]')"
+          done
 
           echo "Reading PR custom domain inventory from Neon branch: ${BRANCH_NAME}"
+          RECORDS_SQL="select hostname, provider_hostname_id as id from user_custom_domains where provider_hostname_id is not null"
+          # Routed domains keep a row after they are unbound, until their resources are gone. Older branches have no such table.
+          if [ "$(psql "$CONN_URI" -v ON_ERROR_STOP=1 -Atc "select to_regclass('public.custom_domain_routes') is not null")" = "t" ]; then
+            # Stop the PR Worker from recreating what the steps below remove; the revision also voids a run in progress.
+            psql "$CONN_URI" -v ON_ERROR_STOP=1 -qc "update custom_domain_routes set due_at = now() + interval '1 year', revision = revision + 1 where environment = 'preview'"
+            RECORDS_SQL="${RECORDS_SQL} union select hostname, state->>'cfId' from custom_domain_routes where environment = 'preview' and state->>'cfId' is not null"
+          fi
           DB_RECORDS=$(psql "$CONN_URI" -v ON_ERROR_STOP=1 -Atc \
-            "select coalesce(json_agg(json_build_object('hostname', hostname, 'providerHostnameId', provider_hostname_id)), '[]'::json) from user_custom_domains where provider_hostname_id is not null;" 2>/dev/null)
+            "select coalesce(json_agg(json_build_object('hostname', hostname, 'providerHostnameId', id)), '[]'::json) from (${RECORDS_SQL}) records;")
 
-          printf '%s\n' "$DB_RECORDS" | node .github/picgo-hub/cloudflare-cleanup.mjs custom-hostnames
+          if [ "$DB_RECORDS" = "[]" ]; then
+            echo "No PR custom domain records found in ${BRANCH_NAME}."
+            exit 0
+          fi
+
+          fetch_cloudflare_pages() {
+            local base_url="$1"
+            local token="$2"
+            local page=1
+            local total_pages=1
+            local results="[]"
+
+            while [ "$page" -le "$total_pages" ]; do
+              local separator="?"
+              if [[ "$base_url" == *\?* ]]; then
+                separator="&"
+              fi
+
+              local response
+              response=$(curl -sS -X GET \
+                "${base_url}${separator}per_page=50&page=${page}" \
+                -H "Authorization: Bearer ${token}" \
+                -H "Content-Type: application/json")
+
+              # errexit does not reach command substitutions, so a refused request must fail explicitly.
+              if ! echo "$response" | jq -e '.success == true' > /dev/null; then
+                echo "::error::Cloudflare refused to list preview resources." >&2
+                return 1
+              fi
+
+              local page_result
+              page_result=$(echo "$response" | jq -c '.result // []')
+              results=$(jq -c --argjson existing "$results" --argjson current "$page_result" -n '$existing + $current')
+
+              local response_page
+              local response_total_pages
+              response_page=$(echo "$response" | jq -r '.result_info.page // empty')
+              response_total_pages=$(echo "$response" | jq -r '.result_info.total_pages // empty')
+
+              if [ -z "$response_page" ] || [ -z "$response_total_pages" ]; then
+                break
+              fi
+
+              page=$((response_page + 1))
+              total_pages="$response_total_pages"
+            done
+
+            printf '%s\n' "$results"
+          }
+
+          echo "Finding DB-backed custom hostnames with origin: ${PR_MEDIA_DOMAIN}"
+          HOSTNAMES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames" "$CF_HOSTNAMES_API_TOKEN")
+          MATCHES=$(echo "$HOSTNAMES" \
+            | jq -c \
+              --arg origin "$PR_MEDIA_DOMAIN" \
+              --argjson db_records "$DB_RECORDS" \
+              'def has_pr_record($hostname_id; $hostname): any($db_records[]?; .providerHostnameId == $hostname_id and .hostname == $hostname);
+               .[]? | select(.custom_origin_server == $origin and has_pr_record(.id; .hostname)) | {id, hostname}')
+
+          if [ -z "$MATCHES" ]; then
+            echo "No DB-backed PR custom hostnames found for ${PR_MEDIA_DOMAIN}."
+            exit 0
+          fi
+
+          ROUTES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes?match=all" "$CF_API_TOKEN")
+
+          echo "$MATCHES" | while IFS= read -r item; do
+            HOSTNAME_ID=$(echo "$item" | jq -r '.id')
+            HOSTNAME=$(echo "$item" | jq -r '.hostname')
+
+            if [ -z "$HOSTNAME_ID" ] || [ -z "$HOSTNAME" ]; then
+              echo "Skipping malformed custom hostname item."
+              continue
+            fi
+
+            # Routes go first: once the hostname is gone, running this cleanup again no longer finds them.
+            ROUTE_IDS=$(echo "$ROUTES" \
+              | jq -r \
+                --arg hostname "$HOSTNAME" \
+                --arg core "$WORKER_NAME" \
+                --arg edge "$EDGE_WORKER_NAME" \
+                '.[]? | select((.pattern == ($hostname + "/*") and .script == $core)
+                  or ((.pattern == ($hostname + "/m/*") or .pattern == ($hostname + "/p/*")) and .script == $edge)) | .id')
+            for ROUTE_ID in $ROUTE_IDS; do
+              echo "Deleting worker route ${ROUTE_ID}"
+              DELETE_ROUTE_RESPONSE=$(curl -sS -X DELETE \
+                "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes/${ROUTE_ID}" \
+                -H "Authorization: Bearer ${CF_API_TOKEN}" \
+                -H "Content-Type: application/json")
+              echo "$DELETE_ROUTE_RESPONSE" | jq -e '.success == true' > /dev/null
+            done
+
+            echo "Deleting custom hostname ${HOSTNAME_ID}"
+            DELETE_HOSTNAME_RESPONSE=$(curl -sS -X DELETE \
+              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames/${HOSTNAME_ID}" \
+              -H "Authorization: Bearer ${CF_HOSTNAMES_API_TOKEN}" \
+              -H "Content-Type: application/json")
+            # Cloudflare omits `success` from a completed custom hostname deletion and returns only the id.
+            echo "$DELETE_HOSTNAME_RESPONSE" | jq -e --arg id "$HOSTNAME_ID" '.success == true or (.success == null and .id == $id)' > /dev/null
+          done
+
+      - name: Delete PR routing DNS records and CloudFront tenants
+        if: always() && !cancelled()
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MEDIA_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID_PICGOCLOUD_COM }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.PREVIEW_DOMAIN_AWS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PREVIEW_DOMAIN_AWS_SECRET }}
+          AWS_REGION: us-east-1
+          PREVIEW_DISTRIBUTION_ID: E1VD7Q7RQYO48P
+        run: node .github/picgo-hub/cleanup-routing.mjs
 
   cleanup-database:
     runs-on: ubuntu-latest
     name: Cleanup Neon Branch
-    # Keep the branch available for all generation checks, including retries.
-    needs: [cleanup-custom-hostnames, cleanup-hyperdrive, cleanup-worker, cleanup-dns]
-    if: |
-      !cancelled() && needs.cleanup-custom-hostnames.result == 'success' &&
-      needs.cleanup-hyperdrive.result == 'success' && needs.cleanup-worker.result == 'success' && needs.cleanup-dns.result == 'success' &&
-      needs.cleanup-custom-hostnames.outputs.generation != '' && needs.cleanup-custom-hostnames.outputs.closed_at != ''
+    needs: cleanup-custom-hostnames
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@v5
@@ -197,33 +290,16 @@ jobs:
           head-ref: ${{ inputs.head_ref }}
           force-pages: ${{ inputs.force_pages }}
 
-      - name: Recheck closure and Neon generation
-        uses: ./.github/picgo-hub/preview-guard
-        with:
-          app-id: ${{ vars.PICGO_APP_ID }}
-          private-key: ${{ secrets.PICGO_APP_PRIVATE_KEY }}
-          dispatch: ${{ toJSON(inputs) }}
-          state: closed
-          closed-at: ${{ needs.cleanup-custom-hostnames.outputs.closed_at }}
-          generation: ${{ needs.cleanup-custom-hostnames.outputs.generation }}
-          check-generation: 'true'
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
-
       - name: Delete Neon Branch
-        if: needs.cleanup-custom-hostnames.outputs.generation != 'absent'
         uses: neondatabase/delete-branch-action@v3
         with:
           project_id: ${{ secrets.NEON_PROJECT_ID }}
-          branch: ${{ needs.cleanup-custom-hostnames.outputs.generation }}
+          branch: pr-${{ inputs.pr_number }}
           api_key: ${{ secrets.NEON_API_KEY }}
 
   cleanup-hyperdrive:
     runs-on: ubuntu-latest
     name: Cleanup Hyperdrive
-    needs: cleanup-custom-hostnames
-    if: ${{ !cancelled() && needs.cleanup-custom-hostnames.result == 'success' && needs.cleanup-custom-hostnames.outputs.generation != '' && needs.cleanup-custom-hostnames.outputs.closed_at != '' }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@v5
@@ -245,32 +321,35 @@ jobs:
           head-ref: ${{ inputs.head_ref }}
           force-pages: ${{ inputs.force_pages }}
 
-      - name: Recheck closure and Neon generation
-        uses: ./.github/picgo-hub/preview-guard
-        with:
-          app-id: ${{ vars.PICGO_APP_ID }}
-          private-key: ${{ secrets.PICGO_APP_PRIVATE_KEY }}
-          dispatch: ${{ toJSON(inputs) }}
-          state: closed
-          closed-at: ${{ needs.cleanup-custom-hostnames.outputs.closed_at }}
-          generation: ${{ needs.cleanup-custom-hostnames.outputs.generation }}
-          check-generation: 'true'
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
-
       - name: Delete Hyperdrive Config
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: node .github/picgo-hub/cloudflare-cleanup.mjs hyperdrive
+        run: |
+          HYPERDRIVE_NAME="picgo-pr-${PR_NUMBER}"
+          echo "Looking for Hyperdrive: $HYPERDRIVE_NAME"
+
+          HYPERDRIVE_ID=$(curl -s -X GET \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/hyperdrive/configs" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            | jq -r --arg name "$HYPERDRIVE_NAME" '.result[] | select(.name == $name) | .id // empty')
+
+          if [ -n "$HYPERDRIVE_ID" ]; then
+            echo "Deleting Hyperdrive config."
+            curl -s -X DELETE \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/hyperdrive/configs/${HYPERDRIVE_ID}" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" \
+              | jq '.success'
+          else
+            echo "Hyperdrive not found, skipping."
+          fi
 
   # Queue cleanup was removed with the CSAM queue pipeline deprecation.
   cleanup-worker:
     runs-on: ubuntu-latest
     name: Cleanup Worker
     needs: [cleanup-hyperdrive, cleanup-custom-hostnames]
-    if: ${{ !cancelled() && needs.cleanup-hyperdrive.result == 'success' && needs.cleanup-custom-hostnames.result == 'success' && needs.cleanup-custom-hostnames.outputs.generation != '' && needs.cleanup-custom-hostnames.outputs.closed_at != '' }}
+    if: always() && !cancelled()
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@v5
@@ -291,32 +370,32 @@ jobs:
           pr-number: ${{ inputs.pr_number }}
           head-ref: ${{ inputs.head_ref }}
           force-pages: ${{ inputs.force_pages }}
-
-      - name: Recheck closure and Neon generation
-        uses: ./.github/picgo-hub/preview-guard
-        with:
-          app-id: ${{ vars.PICGO_APP_ID }}
-          private-key: ${{ secrets.PICGO_APP_PRIVATE_KEY }}
-          dispatch: ${{ toJSON(inputs) }}
-          state: closed
-          closed-at: ${{ needs.cleanup-custom-hostnames.outputs.closed_at }}
-          generation: ${{ needs.cleanup-custom-hostnames.outputs.generation }}
-          check-generation: 'true'
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
 
       - name: Delete Worker
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: node .github/picgo-hub/cloudflare-cleanup.mjs worker
+        run: |
+          case "$WORKER_NAME" in
+            picgo-worker-pr-*) ;;
+            *) echo "::error::Refusing to delete an unexpected Worker name."; exit 1 ;;
+          esac
+          case "$EDGE_WORKER_NAME" in
+            picgo-edge-pr-*) ;;
+            *) echo "::error::Refusing to delete an unexpected Edge Worker name."; exit 1 ;;
+          esac
+
+          for script in "$WORKER_NAME" "$EDGE_WORKER_NAME"; do
+            echo "Deleting Worker: ${script}"
+            curl -s -X DELETE \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/${script}" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" \
+              | jq '.success'
+          done
 
   cleanup-dns:
     runs-on: ubuntu-latest
     name: Cleanup DNS Records
-    needs: cleanup-custom-hostnames
-    if: ${{ !cancelled() && needs.cleanup-custom-hostnames.result == 'success' && needs.cleanup-custom-hostnames.outputs.generation != '' && needs.cleanup-custom-hostnames.outputs.closed_at != '' }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@v5
@@ -337,20 +416,6 @@ jobs:
           pr-number: ${{ inputs.pr_number }}
           head-ref: ${{ inputs.head_ref }}
           force-pages: ${{ inputs.force_pages }}
-
-      - name: Recheck closure and Neon generation
-        uses: ./.github/picgo-hub/preview-guard
-        with:
-          app-id: ${{ vars.PICGO_APP_ID }}
-          private-key: ${{ secrets.PICGO_APP_PRIVATE_KEY }}
-          dispatch: ${{ toJSON(inputs) }}
-          state: closed
-          closed-at: ${{ needs.cleanup-custom-hostnames.outputs.closed_at }}
-          generation: ${{ needs.cleanup-custom-hostnames.outputs.generation }}
-          check-generation: 'true'
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
 
       - name: Delete Pages custom domains and DNS records
         env:
@@ -358,7 +423,63 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID_PICGO_APP }}
           MEDIA_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID_PICGOCLOUD_COM }}
-        run: node .github/picgo-hub/cloudflare-cleanup.mjs dns
+        run: |
+          remove_pages_domain() {
+            local project_name="$1"
+            local domain_name="$2"
+
+            echo "Removing Pages custom domain ${domain_name} from ${project_name}"
+            curl -s -X DELETE \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/pages/projects/${project_name}/domains/${domain_name}" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" \
+              -H "Content-Type: application/json" > /dev/null || true
+          }
+
+          remove_dns_record() {
+            local domain_name="$1"
+            local record_id
+
+            record_id=$(curl -s -X GET \
+              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records?type=CNAME&name=${domain_name}" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              | jq -r '.result[0].id // empty')
+
+            if [ -n "$record_id" ]; then
+              echo "Deleting DNS record for ${domain_name}"
+              curl -s -X DELETE \
+                "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${record_id}" \
+                -H "Authorization: Bearer ${CF_API_TOKEN}" \
+                -H "Content-Type: application/json" > /dev/null || true
+            else
+              echo "DNS record not found for ${domain_name}, skipping."
+            fi
+          }
+
+          remove_pages_domain "picgo-portal" "$PR_PORTAL_DOMAIN"
+          remove_dns_record "$PR_PORTAL_DOMAIN"
+
+          remove_pages_domain "picgo-admin" "$PR_ADMIN_DOMAIN"
+          remove_dns_record "$PR_ADMIN_DOMAIN"
+
+          # Remove the PR media domain's DNS record from the picgocloud.com zone.
+          if [ -n "$MEDIA_ZONE_ID" ]; then
+            MEDIA_RECORD_ID=$(curl -s -X GET \
+              "https://api.cloudflare.com/client/v4/zones/${MEDIA_ZONE_ID}/dns_records?type=CNAME&name=${PR_MEDIA_DOMAIN}" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              | jq -r '.result[0].id // empty')
+
+            if [ -n "$MEDIA_RECORD_ID" ]; then
+              echo "Deleting DNS record for ${PR_MEDIA_DOMAIN}"
+              curl -s -X DELETE \
+                "https://api.cloudflare.com/client/v4/zones/${MEDIA_ZONE_ID}/dns_records/${MEDIA_RECORD_ID}" \
+                -H "Authorization: Bearer ${CF_API_TOKEN}" \
+                -H "Content-Type: application/json" > /dev/null || true
+            else
+              echo "DNS record not found for ${PR_MEDIA_DOMAIN}, skipping."
+            fi
+          fi
 
   comment-cleanup:
     runs-on: ubuntu-latest

@@ -21,22 +21,19 @@ const WORKFLOWS = [
       'Test Worker',
       'Setup Neon Branch && Hyperdrive',
       'Deploy PR Worker (API)',
-      'Register Preview Routing',
       'Detect Pages Changes',
       'Deploy Portal Preview',
       'Deploy Admin Preview',
       'Comment Preview Result',
     ],
     concurrencyGroup: 'picgo-hub-preview-${{ inputs.pr_number }}',
-    cancelInProgress: 'false',
-    routingJob: 'register-routing',
+    cancelInProgress: 'true',
   },
   {
     file: '.github/workflows/picgo-hub-cleanup.yml',
     prefix: 'picgo-hub-cleanup',
     kind: 'cleanup',
     jobs: [
-      'Close Preview Routing',
       'Cleanup Custom Hostnames',
       'Cleanup Neon Branch',
       'Cleanup Hyperdrive',
@@ -44,8 +41,7 @@ const WORKFLOWS = [
       'Cleanup DNS Records',
       'Comment Cleanup Result',
     ],
-    concurrencyGroup: 'picgo-hub-preview-${{ inputs.pr_number }}',
-    routingJob: 'close-routing',
+    concurrencyGroup: 'picgo-hub-cleanup-${{ inputs.pr_number }}',
     cancelInProgress: 'false',
   },
   {
@@ -171,10 +167,6 @@ for (const workflow of WORKFLOWS) {
     const permissions = topLevel(text, 'permissions');
     assert.deepEqual(permissions.body.filter((line) => line.trim()), ['  contents: read']);
     for (const job of jobsOf(text)) {
-      if (job.id === workflow.routingJob) {
-        assert.match(job.lines.join('\n'), /^    permissions:\n      contents: read\n      id-token: write\n    uses: \.\/\.github\/workflows\/picgo-hub-domain-routing.yml$/mu);
-        continue;
-      }
       assert.ok(!job.lines.some((line) => /^ {4}permissions:/u.test(line)), `job ${job.id} widens permissions`);
     }
     refute(text, /GITHUB_TOKEN|github\.token/u);
@@ -199,7 +191,6 @@ for (const workflow of WORKFLOWS) {
 
   test(`${workflow.prefix}: installs and tests run without secrets`, () => {
     for (const job of jobsOf(text)) {
-      if (job.id === workflow.routingJob) continue; // Local workflow call, no steps.
       for (const step of stepsOf(job)) {
         if (/pnpm install|pnpm test|node --test/u.test(step)) assert.doesNotMatch(step, /secrets\./u, step);
       }
@@ -208,10 +199,6 @@ for (const workflow of WORKFLOWS) {
 
   test(`${workflow.prefix}: every job checks out trusted helpers, then validates the dispatch`, () => {
     for (const job of jobsOf(text)) {
-      if (job.id === workflow.routingJob) {
-        assert.match(job.lines.join('\n'), /dispatch: \$\{\{ toJSON\(inputs\) \}\}/u);
-        continue;
-      }
       const [helpers, validate] = stepsOf(job);
       assert.match(helpers, /uses: actions\/checkout@v5\n {8}with:\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/picgo-hub$/mu, job.id);
       assert.match(validate, /uses: \.\/\.github\/picgo-hub\/checkout\n/u, job.id);
@@ -361,15 +348,27 @@ test('preview: cf deploys the PR Core and Edge Workers in preview mode when the 
   refute(text, /--mode (?:"\$CF_MODE"|staging|prod)\b/u);
 });
 
-test('cleanup: all Cloudflare jobs use the checked helper without suppressing failures', () => {
+test('cleanup: removes the PR Edge Worker and its media route', () => {
   const text = read('.github/workflows/picgo-hub-cleanup.yml');
   assert.match(text, /EDGE_WORKER_NAME: picgo-edge-pr-\$\{\{ inputs\.pr_number \}\}/u);
-  for (const kind of ['custom-hostnames', 'hyperdrive', 'worker', 'dns']) {
-    const job = jobsOf(text).find(({ id }) => id === `cleanup-${kind}`);
-    const step = stepsOf(job).at(-1);
-    assert.ok(runScripts(step).at(-1).trimEnd().endsWith(`node .github/picgo-hub/cloudflare-cleanup.mjs ${kind}`), kind);
-    assert.doesNotMatch(step, /continue-on-error|\|\| true|api\.cloudflare\.com/u);
-  }
+  assert.match(text, /for script in "\$WORKER_NAME" "\$EDGE_WORKER_NAME"; do/u);
+  const routes = text.indexOf('echo "Deleting worker route ${ROUTE_ID}"');
+  assert.ok(routes > 0 && routes < text.indexOf('echo "Deleting custom hostname ${HOSTNAME_ID}"'), 'routes must be deleted before the hostname they are found by');
+  assert.match(text, /Refusing to delete an unexpected Worker name/u);
+  assert.match(text, /Refusing to delete an unexpected Edge Worker name/u);
+});
+
+test('cleanup: removes routing resources before the Neon branch, and a refused listing is not an empty one', () => {
+  const jobs = jobsOf(read('.github/workflows/picgo-hub-cleanup.yml'));
+  const steps = stepsOf(jobs.find((job) => job.id === 'cleanup-custom-hostnames'));
+  const hostnames = steps.find((step) => step.includes('name: Delete PR custom hostnames and routes\n'));
+  const routing = steps.find((step) => step.includes('name: Delete PR routing DNS records and CloudFront tenants\n'));
+  assert.match(hostnames, /Cloudflare refused to list preview resources\." >&2\n {16}return 1/u);
+  assert.match(hostnames, /echo "::add-mask::\$CONN_URI"/u);
+  assert.match(hostnames, /\/custom_hostnames" "\$CF_HOSTNAMES_API_TOKEN"\)/u);
+  assert.match(routing, /if: always\(\) && !cancelled\(\)/u);
+  assert.match(routing, /run: node \.github\/picgo-hub\/cleanup-routing\.mjs/u);
+  assert.ok(jobs.find((job) => job.id === 'cleanup-database').lines.includes('    needs: cleanup-custom-hostnames'));
 });
 
 test('PR comments use a pull-requests:write App token and match picgo-bot comments', () => {
