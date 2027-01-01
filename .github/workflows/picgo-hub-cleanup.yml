@@ -94,6 +94,7 @@ jobs:
       - name: Delete PR custom hostnames and routes
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_HOSTNAMES_API_TOKEN: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN }}
           CF_ZONE_ID: ${{ secrets.CLOUDFLARE_CUSTOM_HOSTNAMES_ZONE_ID }}
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
@@ -137,8 +138,15 @@ jobs:
           fi
 
           echo "Reading PR custom domain inventory from Neon branch: ${BRANCH_NAME}"
+          RECORDS_SQL="select hostname, provider_hostname_id as id from user_custom_domains where provider_hostname_id is not null"
+          # Routed domains keep a row after they are unbound, until their resources are gone. Older branches have no such table.
+          if [ "$(psql "$CONN_URI" -v ON_ERROR_STOP=1 -Atc "select to_regclass('public.custom_domain_routes') is not null")" = "t" ]; then
+            # Stop the PR Worker from recreating what the steps below remove.
+            psql "$CONN_URI" -v ON_ERROR_STOP=1 -qc "update custom_domain_routes set due_at = now() + interval '1 year' where environment = 'preview'"
+            RECORDS_SQL="${RECORDS_SQL} union select hostname, state->>'cfId' from custom_domain_routes where environment = 'preview' and state->>'cfId' is not null"
+          fi
           DB_RECORDS=$(psql "$CONN_URI" -v ON_ERROR_STOP=1 -Atc \
-            "select coalesce(json_agg(json_build_object('hostname', hostname, 'providerHostnameId', provider_hostname_id)), '[]'::json) from user_custom_domains where provider_hostname_id is not null;")
+            "select coalesce(json_agg(json_build_object('hostname', hostname, 'providerHostnameId', id)), '[]'::json) from (${RECORDS_SQL}) records;")
 
           if [ "$DB_RECORDS" = "[]" ]; then
             echo "No PR custom domain records found in ${BRANCH_NAME}."
@@ -147,6 +155,7 @@ jobs:
 
           fetch_cloudflare_pages() {
             local base_url="$1"
+            local token="$2"
             local page=1
             local total_pages=1
             local results="[]"
@@ -160,10 +169,14 @@ jobs:
               local response
               response=$(curl -sS -X GET \
                 "${base_url}${separator}per_page=50&page=${page}" \
-                -H "Authorization: Bearer ${CF_API_TOKEN}" \
+                -H "Authorization: Bearer ${token}" \
                 -H "Content-Type: application/json")
 
-              echo "$response" | jq -e '.success == true' > /dev/null
+              # errexit does not reach command substitutions, so a refused request must fail explicitly.
+              if ! echo "$response" | jq -e '.success == true' > /dev/null; then
+                echo "::error::Cloudflare refused to list preview resources." >&2
+                return 1
+              fi
 
               local page_result
               page_result=$(echo "$response" | jq -c '.result // []')
@@ -186,7 +199,7 @@ jobs:
           }
 
           echo "Finding DB-backed custom hostnames with origin: ${PR_MEDIA_DOMAIN}"
-          HOSTNAMES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames")
+          HOSTNAMES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames" "$CF_HOSTNAMES_API_TOKEN")
           MATCHES=$(echo "$HOSTNAMES" \
             | jq -c \
               --arg origin "$PR_MEDIA_DOMAIN" \
@@ -199,7 +212,7 @@ jobs:
             exit 0
           fi
 
-          ROUTES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes?match=all")
+          ROUTES=$(fetch_cloudflare_pages "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes?match=all" "$CF_API_TOKEN")
 
           echo "$MATCHES" | while IFS= read -r item; do
             HOSTNAME_ID=$(echo "$item" | jq -r '.id')
@@ -213,7 +226,7 @@ jobs:
             echo "Deleting custom hostname ${HOSTNAME} (${HOSTNAME_ID})"
             DELETE_HOSTNAME_RESPONSE=$(curl -sS -X DELETE \
               "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames/${HOSTNAME_ID}" \
-              -H "Authorization: Bearer ${CF_API_TOKEN}" \
+              -H "Authorization: Bearer ${CF_HOSTNAMES_API_TOKEN}" \
               -H "Content-Type: application/json")
             echo "$DELETE_HOSTNAME_RESPONSE" | jq -e '.success == true' > /dev/null
 
@@ -235,24 +248,36 @@ jobs:
               echo "Worker route not found for ${ROUTE_PATTERN}, skipping."
             fi
 
-            MEDIA_ROUTE_PATTERN="${HOSTNAME}/m/*"
-            MEDIA_ROUTE_ID=$(echo "$ROUTES" \
-              | jq -r \
-                --arg pattern "$MEDIA_ROUTE_PATTERN" \
-                --arg script "$EDGE_WORKER_NAME" \
-                '.[]? | select(.pattern == $pattern and .script == $script) | .id // empty')
+            for MEDIA_ROUTE_PATTERN in "${HOSTNAME}/m/*" "${HOSTNAME}/p/*"; do
+              MEDIA_ROUTE_ID=$(echo "$ROUTES" \
+                | jq -r \
+                  --arg pattern "$MEDIA_ROUTE_PATTERN" \
+                  --arg script "$EDGE_WORKER_NAME" \
+                  '.[]? | select(.pattern == $pattern and .script == $script) | .id // empty')
 
-            if [ -n "$MEDIA_ROUTE_ID" ]; then
-              echo "Deleting worker route ${MEDIA_ROUTE_PATTERN} (${MEDIA_ROUTE_ID})"
-              DELETE_MEDIA_ROUTE_RESPONSE=$(curl -sS -X DELETE \
-                "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes/${MEDIA_ROUTE_ID}" \
-                -H "Authorization: Bearer ${CF_API_TOKEN}" \
-                -H "Content-Type: application/json")
-              echo "$DELETE_MEDIA_ROUTE_RESPONSE" | jq -e '.success == true' > /dev/null
-            else
-              echo "Worker route not found for ${MEDIA_ROUTE_PATTERN}, skipping."
-            fi
+              if [ -n "$MEDIA_ROUTE_ID" ]; then
+                echo "Deleting worker route ${MEDIA_ROUTE_PATTERN} (${MEDIA_ROUTE_ID})"
+                DELETE_MEDIA_ROUTE_RESPONSE=$(curl -sS -X DELETE \
+                  "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes/${MEDIA_ROUTE_ID}" \
+                  -H "Authorization: Bearer ${CF_API_TOKEN}" \
+                  -H "Content-Type: application/json")
+                echo "$DELETE_MEDIA_ROUTE_RESPONSE" | jq -e '.success == true' > /dev/null
+              else
+                echo "Worker route not found for ${MEDIA_ROUTE_PATTERN}, skipping."
+              fi
+            done
           done
+
+      - name: Delete PR routing DNS records and CloudFront tenants
+        if: always() && !cancelled()
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MEDIA_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID_PICGOCLOUD_COM }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.PREVIEW_DOMAIN_AWS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PREVIEW_DOMAIN_AWS_SECRET }}
+          AWS_REGION: us-east-1
+          PREVIEW_DISTRIBUTION_ID: E1VD7Q7RQYO48P
+        run: node .github/picgo-hub/cleanup-routing.mjs
 
   cleanup-database:
     runs-on: ubuntu-latest
