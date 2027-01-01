@@ -9,14 +9,20 @@ const awsError = (code) => Object.assign(new Error(code), { code });
 /** A CloudFront account where disabling takes one read to deploy and a certificate is in use until its tenant is gone. */
 function account(tenants) {
   const calls = [];
-  const certificates = new Set(tenants.map(({ id }) => `arn:${id}`));
+  const certificates = new Map(tenants.map(({ id }) => [`arn:${id}`, []]));
   let inUse = 1;
   const aws = (args) => {
     const [, command] = args;
     const value = (flag) => args[args.indexOf(flag) + 1];
     calls.push(command);
     if (command === 'list-distribution-tenants') return { DistributionTenantList: tenants.map(({ id }) => ({ Id: id })) };
-    if (command === 'add-tags-to-certificate') return {};
+    if (command === 'list-certificates') return { CertificateSummaryList: [...certificates.keys()].map((CertificateArn) => ({ CertificateArn })) };
+    if (command === 'list-tags-for-certificate') return { Tags: certificates.get(value('--certificate-arn')) };
+    if (command === 'add-tags-to-certificate') {
+      const tags = args.slice(args.indexOf('--tags') + 1).map((tag) => /^Key=(.*),Value=(.*)$/u.exec(tag));
+      certificates.set(value('--certificate-arn'), tags.map(([, Key, Value]) => ({ Key, Value })));
+      return {};
+    }
     if (command === 'delete-certificate') {
       if (inUse-- > 0) throw awsError('ResourceInUseException');
       certificates.delete(value('--certificate-arn'));
@@ -46,7 +52,14 @@ test('removes only the tenants and certificates of this pull request', async () 
   const state = account([{ id: 'mine', edge: 'picgo-edge-pr-27' }, { id: 'other', edge: 'picgo-edge-pr-274' }]);
   assert.equal(await removeTenants({ pr: '27', distributionId, aws: state.aws, sleep }), 1);
   assert.deepEqual(state.tenants.map(({ id, disabled }) => [id, disabled]), [['other', undefined]]);
-  assert.deepEqual([...state.certificates], ['arn:other']);
+  assert.deepEqual([...state.certificates.keys()], ['arn:other']);
+});
+
+test('a second run still finds the certificate of a tenant the first run deleted', async () => {
+  const state = account([{ id: 'mine', edge: 'picgo-edge-pr-27' }, { id: 'other', edge: 'picgo-edge-pr-274' }]);
+  await assert.rejects(removeTenants({ pr: '27', distributionId, aws: state.aws, sleep, attempts: 3 }), /0 tenant\(s\) and 1 certificate/u);
+  await removeTenants({ pr: '27', distributionId, aws: state.aws, sleep });
+  assert.deepEqual([...state.certificates.keys()], ['arn:other']);
 });
 
 test('fails instead of reporting success while a tenant is still there or AWS refuses', async () => {

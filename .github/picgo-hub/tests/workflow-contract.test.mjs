@@ -352,7 +352,8 @@ test('cleanup: removes the PR Edge Worker and its media route', () => {
   const text = read('.github/workflows/picgo-hub-cleanup.yml');
   assert.match(text, /EDGE_WORKER_NAME: picgo-edge-pr-\$\{\{ inputs\.pr_number \}\}/u);
   assert.match(text, /for script in "\$WORKER_NAME" "\$EDGE_WORKER_NAME"; do/u);
-  assert.match(text, /for MEDIA_ROUTE_PATTERN in "\$\{HOSTNAME\}\/m\/\*" "\$\{HOSTNAME\}\/p\/\*"; do/u);
+  const routes = text.indexOf('echo "Deleting worker route ${ROUTE_ID}"');
+  assert.ok(routes > 0 && routes < text.indexOf('echo "Deleting custom hostname ${HOSTNAME_ID}"'), 'routes must be deleted before the hostname they are found by');
   assert.match(text, /Refusing to delete an unexpected Worker name/u);
   assert.match(text, /Refusing to delete an unexpected Edge Worker name/u);
 });
@@ -363,6 +364,7 @@ test('cleanup: removes routing resources before the Neon branch, and a refused l
   const hostnames = steps.find((step) => step.includes('name: Delete PR custom hostnames and routes\n'));
   const routing = steps.find((step) => step.includes('name: Delete PR routing DNS records and CloudFront tenants\n'));
   assert.match(hostnames, /Cloudflare refused to list preview resources\." >&2\n {16}return 1/u);
+  assert.match(hostnames, /echo "::add-mask::\$CONN_URI"/u);
   assert.match(hostnames, /\/custom_hostnames" "\$CF_HOSTNAMES_API_TOKEN"\)/u);
   assert.match(routing, /if: always\(\) && !cancelled\(\)/u);
   assert.match(routing, /run: node \.github\/picgo-hub\/cleanup-routing\.mjs/u);

@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 
 const MEDIA_ZONE = 'picgocloud.com';
 const DISTRIBUTION_TAG = 'picgo:custom-domain-distribution';
+const EDGE_TAG = 'picgo:preview-edge';
+const KEY_TYPES = ['RSA_1024', 'RSA_2048', 'RSA_3072', 'RSA_4096', 'EC_prime256v1', 'EC_secp384r1', 'EC_secp521r1'];
 
 export async function removeDnsRecords({ pr, zoneId, token, fetch = globalThis.fetch }) {
   const suffix = `.pr-${pr}.routes.${MEDIA_ZONE}`;
@@ -49,6 +51,12 @@ export async function removeTenants({ pr, distributionId, aws = awsCli, sleep = 
 
   const pending = new Set();
   const certificates = new Set();
+  // Certificates whose tenant is already gone, from an earlier run or from the PR Worker itself.
+  const { CertificateSummaryList = [] } = aws(['acm', 'list-certificates', '--region', 'us-east-1', '--includes', `managedBy=CLOUDFRONT,keyTypes=${KEY_TYPES.join(',')}`]);
+  for (const { CertificateArn: arn } of CertificateSummaryList) {
+    const { Tags = [] } = unless(['ResourceNotFoundException'], () => aws(['acm', 'list-tags-for-certificate', '--region', 'us-east-1', '--certificate-arn', arn])) ?? {};
+    if ([[DISTRIBUTION_TAG, distributionId], [EDGE_TAG, edge]].every(([key, value]) => Tags.some(({ Key, Value }) => Key === key && Value === value))) certificates.add(arn);
+  }
   for (const { Id } of DistributionTenantList) {
     const current = read(Id);
     const tenant = current?.DistributionTenant;
@@ -57,7 +65,7 @@ export async function removeTenants({ pr, distributionId, aws = awsCli, sleep = 
     const arn = managed?.ManagedCertificateDetails?.CertificateArn;
     if (arn) {
       // The credentials may only delete certificates carrying this tag.
-      aws(['acm', 'add-tags-to-certificate', '--region', 'us-east-1', '--certificate-arn', arn, '--tags', `Key=${DISTRIBUTION_TAG},Value=${distributionId}`]);
+      aws(['acm', 'add-tags-to-certificate', '--region', 'us-east-1', '--certificate-arn', arn, '--tags', `Key=${DISTRIBUTION_TAG},Value=${distributionId}`, `Key=${EDGE_TAG},Value=${edge}`]);
       certificates.add(arn);
     }
     pending.add(Id);

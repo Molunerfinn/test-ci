@@ -136,13 +136,18 @@ jobs:
             echo "Could not get connection URI for '${BRANCH_NAME}'."
             exit 1
           fi
+          # Logs are public, and a psql connection error names the host.
+          echo "::add-mask::$CONN_URI"
+          for field in username password hostname; do
+            echo "::add-mask::$(CONN_URI="$CONN_URI" FIELD="$field" node -p 'new URL(process.env.CONN_URI)[process.env.FIELD]')"
+          done
 
           echo "Reading PR custom domain inventory from Neon branch: ${BRANCH_NAME}"
           RECORDS_SQL="select hostname, provider_hostname_id as id from user_custom_domains where provider_hostname_id is not null"
           # Routed domains keep a row after they are unbound, until their resources are gone. Older branches have no such table.
           if [ "$(psql "$CONN_URI" -v ON_ERROR_STOP=1 -Atc "select to_regclass('public.custom_domain_routes') is not null")" = "t" ]; then
-            # Stop the PR Worker from recreating what the steps below remove.
-            psql "$CONN_URI" -v ON_ERROR_STOP=1 -qc "update custom_domain_routes set due_at = now() + interval '1 year' where environment = 'preview'"
+            # Stop the PR Worker from recreating what the steps below remove; the revision also voids a run in progress.
+            psql "$CONN_URI" -v ON_ERROR_STOP=1 -qc "update custom_domain_routes set due_at = now() + interval '1 year', revision = revision + 1 where environment = 'preview'"
             RECORDS_SQL="${RECORDS_SQL} union select hostname, state->>'cfId' from custom_domain_routes where environment = 'preview' and state->>'cfId' is not null"
           fi
           DB_RECORDS=$(psql "$CONN_URI" -v ON_ERROR_STOP=1 -Atc \
@@ -219,53 +224,34 @@ jobs:
             HOSTNAME=$(echo "$item" | jq -r '.hostname')
 
             if [ -z "$HOSTNAME_ID" ] || [ -z "$HOSTNAME" ]; then
-              echo "Skipping malformed custom hostname item: $item"
+              echo "Skipping malformed custom hostname item."
               continue
             fi
 
-            echo "Deleting custom hostname ${HOSTNAME} (${HOSTNAME_ID})"
-            DELETE_HOSTNAME_RESPONSE=$(curl -sS -X DELETE \
-              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames/${HOSTNAME_ID}" \
-              -H "Authorization: Bearer ${CF_HOSTNAMES_API_TOKEN}" \
-              -H "Content-Type: application/json")
-            echo "$DELETE_HOSTNAME_RESPONSE" | jq -e '.success == true' > /dev/null
-
-            ROUTE_PATTERN="${HOSTNAME}/*"
-            ROUTE_ID=$(echo "$ROUTES" \
+            # Routes go first: once the hostname is gone, running this cleanup again no longer finds them.
+            ROUTE_IDS=$(echo "$ROUTES" \
               | jq -r \
-                --arg pattern "$ROUTE_PATTERN" \
-                --arg script "$WORKER_NAME" \
-                '.[]? | select(.pattern == $pattern and .script == $script) | .id // empty')
-
-            if [ -n "$ROUTE_ID" ]; then
-              echo "Deleting worker route ${ROUTE_PATTERN} (${ROUTE_ID})"
+                --arg hostname "$HOSTNAME" \
+                --arg core "$WORKER_NAME" \
+                --arg edge "$EDGE_WORKER_NAME" \
+                '.[]? | select((.pattern == ($hostname + "/*") and .script == $core)
+                  or ((.pattern == ($hostname + "/m/*") or .pattern == ($hostname + "/p/*")) and .script == $edge)) | .id')
+            for ROUTE_ID in $ROUTE_IDS; do
+              echo "Deleting worker route ${ROUTE_ID}"
               DELETE_ROUTE_RESPONSE=$(curl -sS -X DELETE \
                 "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes/${ROUTE_ID}" \
                 -H "Authorization: Bearer ${CF_API_TOKEN}" \
                 -H "Content-Type: application/json")
               echo "$DELETE_ROUTE_RESPONSE" | jq -e '.success == true' > /dev/null
-            else
-              echo "Worker route not found for ${ROUTE_PATTERN}, skipping."
-            fi
-
-            for MEDIA_ROUTE_PATTERN in "${HOSTNAME}/m/*" "${HOSTNAME}/p/*"; do
-              MEDIA_ROUTE_ID=$(echo "$ROUTES" \
-                | jq -r \
-                  --arg pattern "$MEDIA_ROUTE_PATTERN" \
-                  --arg script "$EDGE_WORKER_NAME" \
-                  '.[]? | select(.pattern == $pattern and .script == $script) | .id // empty')
-
-              if [ -n "$MEDIA_ROUTE_ID" ]; then
-                echo "Deleting worker route ${MEDIA_ROUTE_PATTERN} (${MEDIA_ROUTE_ID})"
-                DELETE_MEDIA_ROUTE_RESPONSE=$(curl -sS -X DELETE \
-                  "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/workers/routes/${MEDIA_ROUTE_ID}" \
-                  -H "Authorization: Bearer ${CF_API_TOKEN}" \
-                  -H "Content-Type: application/json")
-                echo "$DELETE_MEDIA_ROUTE_RESPONSE" | jq -e '.success == true' > /dev/null
-              else
-                echo "Worker route not found for ${MEDIA_ROUTE_PATTERN}, skipping."
-              fi
             done
+
+            echo "Deleting custom hostname ${HOSTNAME_ID}"
+            DELETE_HOSTNAME_RESPONSE=$(curl -sS -X DELETE \
+              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/custom_hostnames/${HOSTNAME_ID}" \
+              -H "Authorization: Bearer ${CF_HOSTNAMES_API_TOKEN}" \
+              -H "Content-Type: application/json")
+            # Cloudflare omits `success` from a completed custom hostname deletion and returns only the id.
+            echo "$DELETE_HOSTNAME_RESPONSE" | jq -e --arg id "$HOSTNAME_ID" '.success == true or (.success == null and .id == $id)' > /dev/null
           done
 
       - name: Delete PR routing DNS records and CloudFront tenants
