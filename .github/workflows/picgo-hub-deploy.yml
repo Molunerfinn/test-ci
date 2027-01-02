@@ -344,8 +344,9 @@ jobs:
             echo "CF_SEND_TELEMETRY=false"
           } >> "$GITHUB_ENV"
           # Custom domain routing. Nothing here is secret: the AWS credentials and the origin secret are in Secrets Store.
-          # Core deploys before Edge, so turn the switches on only after a deploy with everything else in place. To stop
-          # opening CN lines, set only CUSTOM_DOMAIN_CN to false; keep the other settings while any domain still uses them.
+          # Core deploys before Edge: if the Edge step fails, fix it or set CUSTOM_DOMAIN_CN to false and deploy again, because
+          # CN lines would have no origin. To stop opening CN lines, set only CUSTOM_DOMAIN_CN to false; keep the other
+          # settings while any domain still uses them.
           {
             echo "PICGO_DOMAIN_ENV=$MODE"
             echo "CUSTOM_DOMAIN_CONNECTION_GROUP_ID=cg_3OEjYxK0wmuC0CUFPJoopEGUvYJ"
@@ -359,8 +360,8 @@ jobs:
               # Previews have five more, which together are the ten free tenants of the AWS account.
               echo "CUSTOM_DOMAIN_TENANT_LIMIT=5"
             else
-              echo "CUSTOM_DOMAIN_ROUTING=false"
-              echo "CUSTOM_DOMAIN_CN=false"
+              echo "CUSTOM_DOMAIN_ROUTING=true"
+              echo "CUSTOM_DOMAIN_CN=true"
               echo "CUSTOM_DOMAIN_ROUTING_SUFFIX=routes.picgocloud.com"
               # The deploy attaches this name to the production Edge, which has no workers.dev address.
               echo "CUSTOM_DOMAIN_TENANT_ORIGIN=edge-origin.picgopage.com"
