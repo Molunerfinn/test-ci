@@ -329,7 +329,7 @@ test('deploy: cf deploys Core and Edge for the pushed branch when the source has
   refute(text, /--mode production\b|--mode "?production/u);
 });
 
-test('deploy: only staging gets custom domain routing settings, and CN is never on without routing', () => {
+test('deploy: staging and production get their own custom domain routing settings, and CN is never on without routing', () => {
   const steps = stepsOf(jobsOf(read('.github/workflows/picgo-hub-deploy.yml')).find((job) => job.id === 'deploy-worker'));
   const [script] = runScripts(steps.find((step) => step.includes('name: Select cf mode\n')));
   const settings = (branch) => {
@@ -344,20 +344,30 @@ test('deploy: only staging gets custom domain routing settings, and CN is never 
       rmSync(dir, { recursive: true, force: true });
     }
   };
-  assert.deepEqual(settings('production'), { CF_MODE: 'prod', PICGO_HYPERDRIVE_ID: 'prod-db', CF_SEND_TELEMETRY: 'false' });
-
   const staging = settings('main');
-  assert.equal(staging.CF_MODE, 'staging');
-  assert.equal(staging.PICGO_DOMAIN_ENV, 'staging');
-  for (const name of ['ROUTING', 'CN']) assert.match(staging[`CUSTOM_DOMAIN_${name}`], /^(?:true|false)$/u);
-  // CN alone can be switched off, for example during an incident.
-  assert.ok(staging.CUSTOM_DOMAIN_CN === 'false' || staging.CUSTOM_DOMAIN_ROUTING === 'true', 'CN needs routing');
+  const production = settings('production');
+  const cleanup = read('.github/workflows/picgo-hub-cleanup.yml') + read('.github/picgo-hub/cleanup-routing.mjs');
+  for (const [values, mode, database] of [[staging, 'staging', 'dev-db'], [production, 'prod', 'prod-db']]) {
+    assert.equal(values.CF_MODE, mode);
+    assert.equal(values.PICGO_DOMAIN_ENV, mode);
+    assert.equal(values.PICGO_HYPERDRIVE_ID, database);
+    for (const name of ['ROUTING', 'CN']) assert.match(values[`CUSTOM_DOMAIN_${name}`], /^(?:true|false)$/u);
+    // CN alone can be switched off, for example during an incident.
+    assert.ok(values.CUSTOM_DOMAIN_CN === 'false' || values.CUSTOM_DOMAIN_ROUTING === 'true', 'CN needs routing');
+    for (const name of ['CONNECTION_GROUP_ID', 'CONNECTION_ENDPOINT']) assert.ok(values[`CUSTOM_DOMAIN_${name}`], name);
+    assert.ok(!cleanup.includes(values.CUSTOM_DOMAIN_DISTRIBUTION_ID), `closing a pull request must not touch the ${mode} distribution`);
+  }
+  for (const name of ['ROUTING_SUFFIX', 'TENANT_ORIGIN', 'DISTRIBUTION_ID']) {
+    assert.ok(staging[`CUSTOM_DOMAIN_${name}`] && production[`CUSTOM_DOMAIN_${name}`], name);
+    assert.notEqual(staging[`CUSTOM_DOMAIN_${name}`], production[`CUSTOM_DOMAIN_${name}`], `${name} must not be shared`);
+  }
   assert.equal(staging.CUSTOM_DOMAIN_ROUTING_SUFFIX, 'staging.routes.picgocloud.com');
   assert.equal(staging.CUSTOM_DOMAIN_TENANT_ORIGIN, 'picgo-edge-staging.marksz.workers.dev');
-  for (const name of ['DISTRIBUTION_ID', 'CONNECTION_GROUP_ID', 'CONNECTION_ENDPOINT']) assert.ok(staging[`CUSTOM_DOMAIN_${name}`], name);
-  const cleanup = read('.github/workflows/picgo-hub-cleanup.yml');
-  assert.ok(!cleanup.includes(staging.CUSTOM_DOMAIN_DISTRIBUTION_ID), 'closing a pull request must not touch the staging distribution');
-  assert.ok(Number(staging.CUSTOM_DOMAIN_TENANT_LIMIT) < 10, 'ten tenants are free for the whole AWS account');
+  assert.ok(Number(staging.CUSTOM_DOMAIN_TENANT_LIMIT) <= 5, 'staging and previews share the ten free tenants of the AWS account');
+  assert.equal(production.CUSTOM_DOMAIN_ROUTING_SUFFIX, 'routes.picgocloud.com');
+  // A catch-all route in the picgocloud.com zone would send the origin's requests to Core.
+  assert.equal(production.CUSTOM_DOMAIN_TENANT_ORIGIN, 'edge-origin.picgopage.com');
+  assert.equal(production.CUSTOM_DOMAIN_TENANT_LIMIT, 'unlimited');
 });
 
 test('preview: cf deploys the PR Core and Edge Workers in preview mode when the source has cloudflare.config.ts', () => {
