@@ -329,7 +329,7 @@ test('deploy: cf deploys Core and Edge for the pushed branch when the source has
   refute(text, /--mode production\b|--mode "?production/u);
 });
 
-test('deploy: only staging gets custom domain routing settings, and its switches change together', () => {
+test('deploy: only staging gets custom domain routing settings, and CN is never on without routing', () => {
   const steps = stepsOf(jobsOf(read('.github/workflows/picgo-hub-deploy.yml')).find((job) => job.id === 'deploy-worker'));
   const [script] = runScripts(steps.find((step) => step.includes('name: Select cf mode\n')));
   const settings = (branch) => {
@@ -349,8 +349,9 @@ test('deploy: only staging gets custom domain routing settings, and its switches
   const staging = settings('main');
   assert.equal(staging.CF_MODE, 'staging');
   assert.equal(staging.PICGO_DOMAIN_ENV, 'staging');
-  assert.match(staging.CUSTOM_DOMAIN_ROUTING, /^(?:true|false)$/u);
-  assert.equal(staging.CUSTOM_DOMAIN_CN, staging.CUSTOM_DOMAIN_ROUTING);
+  for (const name of ['ROUTING', 'CN']) assert.match(staging[`CUSTOM_DOMAIN_${name}`], /^(?:true|false)$/u);
+  // CN alone can be switched off, for example during an incident.
+  assert.ok(staging.CUSTOM_DOMAIN_CN === 'false' || staging.CUSTOM_DOMAIN_ROUTING === 'true', 'CN needs routing');
   assert.equal(staging.CUSTOM_DOMAIN_ROUTING_SUFFIX, 'staging.routes.picgocloud.com');
   assert.equal(staging.CUSTOM_DOMAIN_TENANT_ORIGIN, 'picgo-edge-staging.marksz.workers.dev');
   for (const name of ['DISTRIBUTION_ID', 'CONNECTION_GROUP_ID', 'CONNECTION_ENDPOINT']) assert.ok(staging[`CUSTOM_DOMAIN_${name}`], name);

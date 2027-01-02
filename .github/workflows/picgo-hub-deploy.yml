@@ -344,13 +344,13 @@ jobs:
             echo "CF_SEND_TELEMETRY=false"
           } >> "$GITHUB_ENV"
           # Custom domain routing of staging; production has none yet. Nothing here is secret: the AWS credentials and the
-          # origin secret are in Secrets Store. Core deploys before Edge, so turn the two switches on only after a deploy
-          # with everything else in place.
+          # origin secret are in Secrets Store. To stop opening CN lines, set only CUSTOM_DOMAIN_CN to false; keep the other
+          # settings while any domain still uses them.
           if [ "$MODE" = staging ]; then
             {
               echo "PICGO_DOMAIN_ENV=staging"
-              echo "CUSTOM_DOMAIN_ROUTING=false"
-              echo "CUSTOM_DOMAIN_CN=false"
+              echo "CUSTOM_DOMAIN_ROUTING=true"
+              echo "CUSTOM_DOMAIN_CN=true"
               echo "CUSTOM_DOMAIN_ROUTING_SUFFIX=staging.routes.picgocloud.com"
               echo "CUSTOM_DOMAIN_TENANT_ORIGIN=picgo-edge-staging.marksz.workers.dev"
               echo "CUSTOM_DOMAIN_DISTRIBUTION_ID=E3617RWHOV4YUR"
