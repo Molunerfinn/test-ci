@@ -343,6 +343,23 @@ jobs:
             echo "PICGO_HYPERDRIVE_ID=$HYPERDRIVE_ID"
             echo "CF_SEND_TELEMETRY=false"
           } >> "$GITHUB_ENV"
+          # Custom domain routing of staging; production has none yet. Nothing here is secret: the AWS credentials and the
+          # origin secret are in Secrets Store. Core deploys before Edge, so turn the two switches on only after a deploy
+          # with everything else in place.
+          if [ "$MODE" = staging ]; then
+            {
+              echo "PICGO_DOMAIN_ENV=staging"
+              echo "CUSTOM_DOMAIN_ROUTING=false"
+              echo "CUSTOM_DOMAIN_CN=false"
+              echo "CUSTOM_DOMAIN_ROUTING_SUFFIX=staging.routes.picgocloud.com"
+              echo "CUSTOM_DOMAIN_TENANT_ORIGIN=picgo-edge-staging.marksz.workers.dev"
+              echo "CUSTOM_DOMAIN_DISTRIBUTION_ID=E3617RWHOV4YUR"
+              echo "CUSTOM_DOMAIN_CONNECTION_GROUP_ID=cg_3OEjYxK0wmuC0CUFPJoopEGUvYJ"
+              echo "CUSTOM_DOMAIN_CONNECTION_ENDPOINT=d1cmcnai6k8yzi.cloudfront.net"
+              # Counts every tenant of the AWS account, previews included; the first ten are free.
+              echo "CUSTOM_DOMAIN_TENANT_LIMIT=8"
+            } >> "$GITHUB_ENV"
+          fi
 
       - name: Deploy Worker with cf
         if: steps.toolchain.outputs.tool == 'cf'
