@@ -343,23 +343,30 @@ jobs:
             echo "PICGO_HYPERDRIVE_ID=$HYPERDRIVE_ID"
             echo "CF_SEND_TELEMETRY=false"
           } >> "$GITHUB_ENV"
-          # Custom domain routing of staging; production has none yet. Nothing here is secret: the AWS credentials and the
-          # origin secret are in Secrets Store. To stop opening CN lines, set only CUSTOM_DOMAIN_CN to false; keep the other
-          # settings while any domain still uses them.
-          if [ "$MODE" = staging ]; then
-            {
-              echo "PICGO_DOMAIN_ENV=staging"
+          # Custom domain routing. Nothing here is secret: the AWS credentials and the origin secret are in Secrets Store.
+          # Core deploys before Edge, so turn the switches on only after a deploy with everything else in place. To stop
+          # opening CN lines, set only CUSTOM_DOMAIN_CN to false; keep the other settings while any domain still uses them.
+          {
+            echo "PICGO_DOMAIN_ENV=$MODE"
+            echo "CUSTOM_DOMAIN_CONNECTION_GROUP_ID=cg_3OEjYxK0wmuC0CUFPJoopEGUvYJ"
+            echo "CUSTOM_DOMAIN_CONNECTION_ENDPOINT=d1cmcnai6k8yzi.cloudfront.net"
+            if [ "$MODE" = staging ]; then
               echo "CUSTOM_DOMAIN_ROUTING=true"
               echo "CUSTOM_DOMAIN_CN=true"
               echo "CUSTOM_DOMAIN_ROUTING_SUFFIX=staging.routes.picgocloud.com"
               echo "CUSTOM_DOMAIN_TENANT_ORIGIN=picgo-edge-staging.marksz.workers.dev"
               echo "CUSTOM_DOMAIN_DISTRIBUTION_ID=E3617RWHOV4YUR"
-              echo "CUSTOM_DOMAIN_CONNECTION_GROUP_ID=cg_3OEjYxK0wmuC0CUFPJoopEGUvYJ"
-              echo "CUSTOM_DOMAIN_CONNECTION_ENDPOINT=d1cmcnai6k8yzi.cloudfront.net"
-              # Counts every tenant of the AWS account, previews included; the first ten are free.
               echo "CUSTOM_DOMAIN_TENANT_LIMIT=8"
-            } >> "$GITHUB_ENV"
-          fi
+            else
+              echo "CUSTOM_DOMAIN_ROUTING=false"
+              echo "CUSTOM_DOMAIN_CN=false"
+              echo "CUSTOM_DOMAIN_ROUTING_SUFFIX=routes.picgocloud.com"
+              # The deploy attaches this name to the production Edge, which has no workers.dev address.
+              echo "CUSTOM_DOMAIN_TENANT_ORIGIN=edge-origin.picgopage.com"
+              echo "CUSTOM_DOMAIN_DISTRIBUTION_ID=E1QX0NN7TAF0PL"
+              echo "CUSTOM_DOMAIN_TENANT_LIMIT=unlimited"
+            fi
+          } >> "$GITHUB_ENV"
 
       - name: Deploy Worker with cf
         if: steps.toolchain.outputs.tool == 'cf'
