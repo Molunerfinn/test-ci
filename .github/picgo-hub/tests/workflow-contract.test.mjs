@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -325,6 +327,36 @@ test('deploy: cf deploys Core and Edge for the pushed branch when the source has
   assert.match(edge, /working-directory: hub\/packages\/worker\/edge\n/u);
   assert.match(edge, /run: pnpm exec cf deploy --mode "\$CF_MODE" --force$/mu);
   refute(text, /--mode production\b|--mode "?production/u);
+});
+
+test('deploy: only staging gets custom domain routing settings, and its switches change together', () => {
+  const steps = stepsOf(jobsOf(read('.github/workflows/picgo-hub-deploy.yml')).find((job) => job.id === 'deploy-worker'));
+  const [script] = runScripts(steps.find((step) => step.includes('name: Select cf mode\n')));
+  const settings = (branch) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'select-mode-'));
+    try {
+      const file = path.join(dir, 'env');
+      execFileSync('bash', ['-e', '-c', script], {
+        env: { PATH: process.env.PATH, TARGET_BRANCH: branch, GITHUB_ENV: file, PROD_HYPERDRIVE_ID: 'prod-db', DEV_HYPERDRIVE_ID: 'dev-db' },
+      });
+      return Object.fromEntries(readFileSync(file, 'utf8').trim().split('\n').map((line) => line.split('=')));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  assert.deepEqual(settings('production'), { CF_MODE: 'prod', PICGO_HYPERDRIVE_ID: 'prod-db', CF_SEND_TELEMETRY: 'false' });
+
+  const staging = settings('main');
+  assert.equal(staging.CF_MODE, 'staging');
+  assert.equal(staging.PICGO_DOMAIN_ENV, 'staging');
+  assert.match(staging.CUSTOM_DOMAIN_ROUTING, /^(?:true|false)$/u);
+  assert.equal(staging.CUSTOM_DOMAIN_CN, staging.CUSTOM_DOMAIN_ROUTING);
+  assert.equal(staging.CUSTOM_DOMAIN_ROUTING_SUFFIX, 'staging.routes.picgocloud.com');
+  assert.equal(staging.CUSTOM_DOMAIN_TENANT_ORIGIN, 'picgo-edge-staging.marksz.workers.dev');
+  for (const name of ['DISTRIBUTION_ID', 'CONNECTION_GROUP_ID', 'CONNECTION_ENDPOINT']) assert.ok(staging[`CUSTOM_DOMAIN_${name}`], name);
+  const cleanup = read('.github/workflows/picgo-hub-cleanup.yml');
+  assert.ok(!cleanup.includes(staging.CUSTOM_DOMAIN_DISTRIBUTION_ID), 'closing a pull request must not touch the staging distribution');
+  assert.ok(Number(staging.CUSTOM_DOMAIN_TENANT_LIMIT) < 10, 'ten tenants are free for the whole AWS account');
 });
 
 test('preview: cf deploys the PR Core and Edge Workers in preview mode when the source has cloudflare.config.ts', () => {
