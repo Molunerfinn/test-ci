@@ -363,7 +363,7 @@ test('deploy: staging and production get their own custom domain routing setting
   }
   assert.equal(staging.CUSTOM_DOMAIN_ROUTING_SUFFIX, 'staging.routes.picgocloud.com');
   assert.equal(staging.CUSTOM_DOMAIN_TENANT_ORIGIN, 'picgo-edge-staging.marksz.workers.dev');
-  assert.ok(Number(staging.CUSTOM_DOMAIN_TENANT_LIMIT) < 10, 'ten tenants are free for the whole AWS account');
+  assert.ok(Number(staging.CUSTOM_DOMAIN_TENANT_LIMIT) <= 5, 'staging and previews share the ten free tenants of the AWS account');
   assert.equal(production.CUSTOM_DOMAIN_ROUTING_SUFFIX, 'routes.picgocloud.com');
   // A catch-all route in the picgocloud.com zone would send the origin's requests to Core.
   assert.equal(production.CUSTOM_DOMAIN_TENANT_ORIGIN, 'edge-origin.picgopage.com');

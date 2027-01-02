@@ -356,7 +356,8 @@ jobs:
               echo "CUSTOM_DOMAIN_ROUTING_SUFFIX=staging.routes.picgocloud.com"
               echo "CUSTOM_DOMAIN_TENANT_ORIGIN=picgo-edge-staging.marksz.workers.dev"
               echo "CUSTOM_DOMAIN_DISTRIBUTION_ID=E3617RWHOV4YUR"
-              echo "CUSTOM_DOMAIN_TENANT_LIMIT=8"
+              # Previews have five more, which together are the ten free tenants of the AWS account.
+              echo "CUSTOM_DOMAIN_TENANT_LIMIT=5"
             else
               echo "CUSTOM_DOMAIN_ROUTING=false"
               echo "CUSTOM_DOMAIN_CN=false"
